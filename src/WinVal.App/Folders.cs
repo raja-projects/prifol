@@ -2,6 +2,9 @@ namespace WinVal.App;
 
 public static class Folders
 {
+    private const FileAttributes Hidden_ =
+        FileAttributes.Hidden | FileAttributes.System | FileAttributes.NotContentIndexed;
+
     private static string List_ => Path.Combine(WinVal.Shared.WinValPaths.Root, "folders.dat");
 
     public static List<string> Load() =>
@@ -41,8 +44,8 @@ public static class Folders
         {
             var d = new DirectoryInfo(p);
             if (!d.Exists) return;
-            if (hide) d.Attributes |= FileAttributes.Hidden | FileAttributes.System;
-            else d.Attributes &= ~(FileAttributes.Hidden | FileAttributes.System);
+            if (hide) d.Attributes |= Hidden_;
+            else d.Attributes &= ~Hidden_;
         }
         catch { }
     }
