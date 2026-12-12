@@ -12,25 +12,36 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '8.0.x' }
-      - name: build
+      - name: publish
         shell: powershell
         run: |
-          Get-ChildItem -Recurse -Filter *.csproj | ForEach-Object {
-            dotnet build $_.FullName -c Release
+          $common = @("-c","Release","-r","win-x64","--self-contained","true",
+                      "-p:PublishSingleFile=true","-p:IncludeNativeLibrariesForSelfExtract=true",
+                      "-p:EnableCompressionInSingleFile=true","-p:DebugType=none")
+          foreach ($p in @("src\WinVal.App\WinVal.App.csproj",
+                           "src\WinVal.Cli\WinVal.Cli.csproj",
+                           "src\WinVal.Service\WinVal.Service.csproj",
+                           "src\WinVal.Installer\WinVal.Installer.csproj")) {
+            dotnet publish $p @common
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
       - name: selftest
         shell: powershell
         run: |
-          $p = Start-Process -FilePath ".\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          $exe = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish\WinVal.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { exit 1 }
       - name: package
         shell: powershell
         run: |
+          $app = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish"
+          $cli = ".\src\WinVal.Cli\bin\Release\net8.0-windows\win-x64\publish"
+          $svc = ".\src\WinVal.Service\bin\Release\net8.0-windows\win-x64\publish"
+          $ins = ".\src\WinVal.Installer\bin\Release\net8.0-windows\win-x64\publish"
           New-Item -ItemType Directory -Force dist\payload | Out-Null
-          Copy-Item .\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe dist\payload\
-          Copy-Item .\src\WinVal.Cli\bin\Release\net8.0-windows\wv.exe dist\payload\
-          Copy-Item .\src\WinVal.Service\bin\Release\net8.0-windows\WinValSvc.exe dist\payload\
-          Copy-Item .\src\WinVal.Installer\bin\Release\net8.0-windows\WinVal.Setup.exe dist\WinVal.Setup.exe
+          Copy-Item "$app\WinVal.exe" dist\payload\
+          Copy-Item "$cli\wv.exe" dist\payload\
+          Copy-Item "$svc\WinValSvc.exe" dist\payload\
+          Copy-Item "$ins\WinVal.Setup.exe" dist\WinVal.Setup.exe
       - uses: actions/upload-artifact@v4
         with: { name: winval-setup, path: dist }
