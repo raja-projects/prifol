@@ -5,7 +5,6 @@ namespace WinVal.App;
 
 internal static class Program
 {
-    private static NotifyIcon _tray = null!;
     private static MainForm? _panel;
     private static volatile bool _want;
     private static EventWaitHandle _show = null!;
@@ -47,19 +46,7 @@ internal static class Program
             if (f.ShowDialog() != DialogResult.OK) return 0;
         }
 
-        Icon trayIcon;
-        try { trayIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Shield; }
-        catch { trayIcon = SystemIcons.Shield; }
-
-        _tray = new NotifyIcon
-        {
-            Icon = trayIcon,
-            Text = "WinVal - Protected",
-            Visible = true
-        };
-
         Application.Run();
-        _tray.Visible = false;
         return 0;
     }
 
