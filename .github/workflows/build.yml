@@ -41,7 +41,7 @@ jobs:
           $fs = [System.IO.File]::Create("src/WinVal.App/icon.ico")
           $ico.Save($fs)
           $fs.Close()
-      - name: veracrypt
+      - name: engine
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -59,7 +59,6 @@ jobs:
               if ($len -gt 10000000) { Write-Host "ok"; exit 0 }
             }
           }
-          Write-Host "all downloads failed"
           exit 1
       - name: publish
         shell: powershell
@@ -80,7 +79,7 @@ jobs:
           $exe = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish\WinVal.exe"
           $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { exit 1 }
-      - name: package
+      - name: stage
         shell: powershell
         run: |
           $app = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish"
@@ -94,5 +93,13 @@ jobs:
           Copy-Item "$ins\WinVal.Setup.exe" dist\WinVal.Setup.exe
           Copy-Item "GETTING-STARTED.txt" dist\
           Copy-Item "USAGE.md" dist\
+      - name: sfx
+        shell: powershell
+        run: |
+          $cfg = ";!@Install@!UTF-8!`r`nTitle=`"WinVal Setup`"`r`nGUIMode=`"2`"`r`nRunProgram=`"WinVal.Setup.exe`"`r`n;!@InstallEnd@!`r`n"
+          [IO.File]::WriteAllText("$PWD\dist\config.txt", $cfg, [Text.Encoding]::UTF8)
+          & "C:\Program Files\7-Zip\7z.exe" a -mx=9 -sfx"C:\Program Files\7-Zip\7z.sfx" WinVal-Setup.exe ".\dist\*"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          (Get-Item WinVal-Setup.exe).Length
       - uses: actions/upload-artifact@v4
-        with: { name: winval-setup, path: dist }
+        with: { name: winval-installer, path: WinVal-Setup.exe }
