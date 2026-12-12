@@ -57,8 +57,6 @@ internal static class Program
             Text = "WinVal - Protected",
             Visible = true
         };
-        _tray.DoubleClick += (_, _) => ShowPanel();
-        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowPanel(); };
 
         Application.Run();
         _tray.Visible = false;
