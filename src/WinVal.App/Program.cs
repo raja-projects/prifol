@@ -16,6 +16,15 @@ internal static class Program
         if (args.Contains("--selftest")) return SelfTest();
 
         WinValPaths.Ensure();
+        try { File.Delete(WinValPaths.StopFlag); } catch { }
+        ApplicationConfiguration.Initialize();
+
+        if (args.Contains("--browser"))
+        {
+            using var p = new PromptForm();
+            if (p.ShowDialog() == DialogResult.OK) Browser.Launch();
+            return 0;
+        }
 
         if (args.Contains("--panel"))
         {
@@ -24,8 +33,6 @@ internal static class Program
 
         using var mutex = new Mutex(true, @"Local\WinVal.Single", out var first);
         if (!first) return 0;
-
-        ApplicationConfiguration.Initialize();
 
         _show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WinVal.Show");
         new Thread(() => { while (true) { _show.WaitOne(); _want = true; } }) { IsBackground = true }.Start();
@@ -40,22 +47,18 @@ internal static class Program
             if (f.ShowDialog() != DialogResult.OK) return 0;
         }
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Open panel", null, (_, _) => ShowPanel());
-        menu.Items.Add("Lock all now", null, (_, _) => { Folders.HideAll(); IconLink.Remove(); });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Status: Protected", null, (_, _) => { });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => Application.Exit());
+        Icon trayIcon;
+        try { trayIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Shield; }
+        catch { trayIcon = SystemIcons.Shield; }
 
         _tray = new NotifyIcon
         {
-            Icon = SystemIcons.Shield,
+            Icon = trayIcon,
             Text = "WinVal - Protected",
-            Visible = true,
-            ContextMenuStrip = menu
+            Visible = true
         };
         _tray.DoubleClick += (_, _) => ShowPanel();
+        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowPanel(); };
 
         Application.Run();
         _tray.Visible = false;
