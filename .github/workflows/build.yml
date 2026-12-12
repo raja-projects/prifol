@@ -44,10 +44,23 @@ jobs:
       - name: veracrypt
         shell: powershell
         run: |
-          $url = "https://launchpad.net/veracrypt/trunk/1.26.7/+download/VeraCrypt_Setup_x64_1.26.7.msi"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Invoke-WebRequest -Uri $url -OutFile dist\VeraCrypt.msi
-          (Get-Item dist\VeraCrypt.msi).Length
+          $urls = @(
+            "https://launchpad.net/veracrypt/trunk/1.26.7/+download/VeraCrypt_Setup_x64_1.26.7.msi",
+            "https://launchpad.net/veracrypt/trunk/1.26.20/+download/VeraCrypt_Setup_x64_1.26.20.msi",
+            "https://launchpad.net/veracrypt/trunk/1.25.9/+download/VeraCrypt_Setup_x64_1.25.9.msi"
+          )
+          foreach ($u in $urls) {
+            Write-Host "trying $u"
+            curl.exe -L --retry 2 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\VeraCrypt.msi $u
+            if (Test-Path dist\VeraCrypt.msi) {
+              $len = (Get-Item dist\VeraCrypt.msi).Length
+              Write-Host "size $len"
+              if ($len -gt 10000000) { Write-Host "ok"; exit 0 }
+            }
+          }
+          Write-Host "all downloads failed"
+          exit 1
       - name: publish
         shell: powershell
         run: |
