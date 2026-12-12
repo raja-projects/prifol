@@ -40,8 +40,9 @@ public sealed class MainForm : Form
         _manageView.Controls.Add(open);
         _manageView.Controls.Add(lockAll);
 
-        Controls.Add(_unlockView);
         Controls.Add(_manageView);
+        Controls.Add(_unlockView);
+        _unlockView.BringToFront();
 
         FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
     }
