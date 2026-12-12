@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 
 namespace WinVal.App;
 
-internal static class Code
+public static class Code
 {
     private static string Store => Path.Combine(WinVal.Shared.WinValPaths.Root, "code.dat");
     public static bool IsSet => File.Exists(Store);
