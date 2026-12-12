@@ -20,7 +20,7 @@ public static class Container
     public static bool Create(string path, int sizeMb, string password)
     {
         if (!File.Exists(Vc)) return false;
-        var code = Run("/c /q /v \"" + path + "\" /s " + sizeMb + "M /e /p \"" + password +
+        var code = Run("/c /q /s /v \"" + path + "\" /s " + sizeMb + "M /e /p \"" + password +
                        "\" /k \"\" /h sha512 /f NTFS /d", 900000);
         if (code != 0) return false;
         File.WriteAllText(Pointer, path);
@@ -31,7 +31,10 @@ public static class Container
     {
         if (!File.Exists(Vc) || !Exists) return false;
         var code = Run("/v \"" + FilePath + "\" /l " + Letter + " /p \"" + password + "\" /q /s /a", 120000);
-        return code == 0 && IsMounted;
+        if (code != 0 || !IsMounted) return false;
+        try { Run("/q /s", 2000); } catch { }
+        Process.Start(new ProcessStartInfo("label.exe", Letter + " WinVal") { UseShellExecute = false, CreateNoWindow = true })?.WaitForExit(5000);
+        return true;
     }
 
     public static void Dismount()
