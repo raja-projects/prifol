@@ -96,8 +96,9 @@ jobs:
       - name: sfx
         shell: powershell
         run: |
-          $cfg = ";!@Install@!UTF-8!`r`nTitle=`"WinVal Setup`"`r`nGUIMode=`"2`"`r`nRunProgram=`"WinVal.Setup.exe`"`r`n;!@InstallEnd@!`r`n"
-          [IO.File]::WriteAllText("$PWD\dist\config.txt", $cfg, [Text.Encoding]::UTF8)
+          $cfg = ";!@Install@!UTF-8!`r`nTitle=`"WinVal Setup`"`r`nRunProgram=`"WinVal.Setup.exe`"`r`n;!@InstallEnd@!`r`n"
+          $enc = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText("$PWD\dist\config.txt", $cfg, $enc)
           & "C:\Program Files\7-Zip\7z.exe" a -mx=9 -sfx"C:\Program Files\7-Zip\7z.sfx" WinVal-Setup.exe ".\dist\*"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           (Get-Item WinVal-Setup.exe).Length
