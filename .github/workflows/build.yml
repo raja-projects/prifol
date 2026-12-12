@@ -46,13 +46,13 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $urls = @(
-            "https://launchpad.net/veracrypt/trunk/1.26.7/+download/VeraCrypt_Setup_x64_1.26.7.msi",
-            "https://launchpad.net/veracrypt/trunk/1.26.20/+download/VeraCrypt_Setup_x64_1.26.20.msi",
-            "https://launchpad.net/veracrypt/trunk/1.25.9/+download/VeraCrypt_Setup_x64_1.25.9.msi"
+            "https://github.com/veracrypt/VeraCrypt/releases/download/VeraCrypt_1.26.31/VeraCrypt_Setup_x64_1.26.31.msi",
+            "https://launchpad.net/veracrypt/trunk/1.26.24/+download/VeraCrypt_Setup_x64_1.26.24.msi"
           )
           foreach ($u in $urls) {
             Write-Host "trying $u"
-            curl.exe -L --retry 2 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\VeraCrypt.msi $u
+            Remove-Item dist\VeraCrypt.msi -ErrorAction SilentlyContinue
+            curl.exe -L --retry 3 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\VeraCrypt.msi $u
             if (Test-Path dist\VeraCrypt.msi) {
               $len = (Get-Item dist\VeraCrypt.msi).Length
               Write-Host "size $len"
