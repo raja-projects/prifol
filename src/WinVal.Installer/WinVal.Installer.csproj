@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>WinVal.Setup</AssemblyName>
+    <FileDescription>WinVal Setup</FileDescription>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinVal.Shared\WinVal.Shared.csproj" />
+  </ItemGroup>
+</Project>
