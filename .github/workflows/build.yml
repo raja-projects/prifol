@@ -12,6 +12,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with: { dotnet-version: '8.0.x' }
+      - name: icon
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 32,32
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.SmoothingMode = 'AntiAlias'
+          $g.Clear([System.Drawing.Color]::Transparent)
+          $pts = @(
+            (New-Object System.Drawing.Point 16,2),
+            (New-Object System.Drawing.Point 29,8),
+            (New-Object System.Drawing.Point 29,17),
+            (New-Object System.Drawing.Point 16,30),
+            (New-Object System.Drawing.Point 3,17),
+            (New-Object System.Drawing.Point 3,8)
+          )
+          $fill = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(0,120,212))
+          $g.FillPolygon($fill, $pts)
+          $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::White), 3
+          $g.DrawLines($pen, @(
+            (New-Object System.Drawing.Point 10,16),
+            (New-Object System.Drawing.Point 14,21),
+            (New-Object System.Drawing.Point 23,11)
+          ))
+          $h = $bmp.GetHicon()
+          $ico = [System.Drawing.Icon]::FromHandle($h)
+          $fs = [System.IO.File]::Create("src/WinVal.App/icon.ico")
+          $ico.Save($fs)
+          $fs.Close()
       - name: publish
         shell: powershell
         run: |
