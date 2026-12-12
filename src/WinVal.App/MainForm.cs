@@ -43,14 +43,14 @@ public sealed class MainForm : Form
         Controls.Add(_unlockView);
         Controls.Add(_manageView);
 
-        FormClosing += (_, _) => { Container.Dismount(); IconLink.Remove(); };
+        FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
     }
 
     private void TryUnlock()
     {
         if (!Code.Verify(_code.Text)) { _msg.Text = "Wrong code."; _code.Clear(); return; }
 
-        if (!Container.Exists)
+        if (!Vault.Exists)
         {
             _msg.Text = "";
             _code.Clear();
@@ -60,7 +60,7 @@ public sealed class MainForm : Form
             return;
         }
 
-        if (!Container.Mount(_code.Text)) { _msg.Text = "Could not open the vault."; return; }
+        if (!Vault.Mount(_code.Text)) { _msg.Text = "Could not open the vault."; return; }
 
         _msg.Text = "";
         _code.Clear();
@@ -73,21 +73,20 @@ public sealed class MainForm : Form
     private void Reload()
     {
         _lic.Text = Licence.Status;
-        _state.Text = Container.Exists
-            ? (Container.IsMounted ? "Vault open at W:" : "Vault locked")
+        _state.Text = Vault.Exists
+            ? (Vault.IsMounted ? "Vault open at W:" : "Vault locked")
             : "No vault yet. Click Create vault.";
     }
 
     private void CreateVault()
     {
-        if (Container.Exists) { MessageBox.Show("A vault already exists."); return; }
+        if (Vault.Exists) { MessageBox.Show("A vault already exists."); return; }
 
         using var dlg = new SaveFileDialog
         {
             Title = "Where to keep the vault",
             FileName = "WinValVault.dat",
-            Filter = "WinVal vault (*.dat)|*.dat",
-            InitialDirectory = Path.GetPathRoot(WinValPaths.StoreDir)
+            Filter = "WinVal vault (*.dat)|*.dat"
         };
         if (dlg.ShowDialog() != DialogResult.OK) return;
 
@@ -98,20 +97,20 @@ public sealed class MainForm : Form
         var pw = Prompt("Choose a password for the vault:", "");
         if (pw.Length < 8) { MessageBox.Show("At least 8 characters."); return; }
 
-        if (!Container.Create(dlg.FileName, gb * 1024, pw))
+        if (!Vault.Create(dlg.FileName, gb * 1024, pw))
         {
-            MessageBox.Show("Could not create the vault. Is VeraCrypt installed?");
+            MessageBox.Show("Could not create the vault. Is the engine installed?");
             return;
         }
 
         Reload();
-        MessageBox.Show("Vault created at " + dlg.FileName);
+        MessageBox.Show("Vault created.");
     }
 
     private void OpenDrive()
     {
-        if (!Container.IsMounted) { MessageBox.Show("Unlock the vault first."); return; }
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", Container.Letter + "\\")
+        if (!Vault.IsMounted) { MessageBox.Show("Unlock the vault first."); return; }
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", Vault.Letter + "\\")
         { UseShellExecute = true });
     }
 
