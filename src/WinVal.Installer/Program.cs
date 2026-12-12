@@ -9,6 +9,9 @@ if (args.Contains("--uninstall")) { Uninstall(); return 0; }
 Console.WriteLine("WinVal - installing");
 WinValPaths.Ensure();
 
+var listFile = Path.Combine(WinValPaths.Root, "folders.dat");
+if (!File.Exists(listFile)) File.WriteAllLines(listFile, new[] { WinValPaths.StoreDir });
+
 Console.WriteLine("[1/6] Exclusions");
 Exclude(WinValPaths.Root);
 Exclude(WinValPaths.AppExe);
@@ -23,7 +26,7 @@ Copy(Path.Combine(payload, "WinValSvc.exe"), WinValPaths.ServiceExe);
 
 Console.WriteLine("[3/6] Service");
 Sc("create " + WinValPaths.ServiceName + " binPath= \"" + WinValPaths.ServiceExe + "\" start= auto DisplayName= \"" + WinValPaths.ServiceDisplay + "\"");
-Sc("description " + WinValPaths.ServiceName + " \"Keeps your private folder locked and available.\"");
+Sc("description " + WinValPaths.ServiceName + " \"Keeps your private folders locked and available.\"");
 Sc("start " + WinValPaths.ServiceName);
 
 Console.WriteLine("[4/6] Autostart");
@@ -74,6 +77,7 @@ static void Copy(string from, string to)
 {
     if (!File.Exists(from)) { Console.WriteLine("  missing " + from); return; }
     File.Copy(from, to, true);
+    try { File.Delete(to + ":Zone.Identifier"); } catch { }
 }
 
 static void Uninstall()
