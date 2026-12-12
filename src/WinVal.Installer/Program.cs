@@ -75,6 +75,18 @@ Console.WriteLine("Done. Type wv in Command Prompt to open WinVal.");
 Thread.Sleep(2500);
 return 0;
 
+static void FastStartupOff()
+{
+    try
+    {
+        using var k = Registry.LocalMachine.OpenSubKey(
+            @"SYSTEM\CurrentControlSet\Control\Session Manager\Power", true);
+        k?.SetValue("HiberbootEnabled", 0, RegistryValueKind.DWord);
+        Console.WriteLine("  fast startup off");
+    }
+    catch { Console.WriteLine("  fast startup skipped"); }
+}
+
 static void InstallVeraCrypt()
 {
     if (File.Exists(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe")))
@@ -82,41 +94,44 @@ static void InstallVeraCrypt()
         Console.WriteLine("  already installed");
         return;
     }
+
     var msi = Path.Combine(AppContext.BaseDirectory, "VeraCrypt.msi");
     if (!File.Exists(msi)) { Console.WriteLine("  msi missing"); return; }
 
-    var psi = new ProcessStartInfo("msiexec.exe",
-        "/i \"" + msi + "\" /qn /norestart DISABLESCREENPROTECTION=1")
-    { UseShellExecute = false, CreateNoWindow = true };
+    var log = Path.Combine(Path.GetTempPath(), "winval-vc.log");
+    var code = Run("msiexec.exe",
+        "/i \"" + msi + "\" /qn /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 /l*v \"" + log + "\"", 240000);
+    Console.WriteLine("  exit " + code);
+
+    if (code != 0 && code != 3010)
+    {
+        code = Run("msiexec.exe",
+            "/i \"" + msi + "\" /qb /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1", 300000);
+        Console.WriteLine("  retry exit " + code);
+    }
+}
+
+static int Run(string exe, string a, int ms)
+{
+    var psi = new ProcessStartInfo(exe, a) { UseShellExecute = false, CreateNoWindow = true };
     using var x = Process.Start(psi)!;
-    x.WaitForExit(180000);
-    Console.WriteLine("  exit " + x.ExitCode);
+    x.WaitForExit(ms);
+    try { return x.ExitCode; } catch { return -1; }
 }
 
 static void Exclude(string p)
 {
-    var psi = new ProcessStartInfo("powershell.exe",
-        "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath '" + p + "' -ErrorAction SilentlyContinue\"")
-    { UseShellExecute = false, CreateNoWindow = true };
-    using var x = Process.Start(psi)!;
-    x.WaitForExit(20000);
+    Run("powershell.exe",
+        "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath '" + p + "' -ErrorAction SilentlyContinue\"", 20000);
 }
 
 static void ExcludeProcess(string name)
 {
-    var psi = new ProcessStartInfo("powershell.exe",
-        "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionProcess '" + name + "' -ErrorAction SilentlyContinue\"")
-    { UseShellExecute = false, CreateNoWindow = true };
-    using var x = Process.Start(psi)!;
-    x.WaitForExit(20000);
+    Run("powershell.exe",
+        "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionProcess '" + name + "' -ErrorAction SilentlyContinue\"", 20000);
 }
 
-static void Sc(string a)
-{
-    var psi = new ProcessStartInfo("sc.exe", a) { UseShellExecute = false, CreateNoWindow = true };
-    using var x = Process.Start(psi)!;
-    x.WaitForExit(30000);
-}
+static void Sc(string a) => Run("sc.exe", a, 30000);
 
 static void Copy(string from, string to)
 {
@@ -152,6 +167,6 @@ static void Uninstall()
 
     try { Directory.Delete(WinValPaths.Root, true); } catch { }
     try { Directory.Delete(WinValPaths.Backup, true); } catch { }
-    Console.WriteLine("Removed. VeraCrypt itself is left installed.");
+    Console.WriteLine("Removed. VeraCrypt is left installed.");
     Thread.Sleep(2500);
 }
