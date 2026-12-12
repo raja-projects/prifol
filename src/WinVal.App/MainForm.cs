@@ -43,6 +43,15 @@ public sealed class MainForm : Form
         Controls.Add(_manage);
 
         _manage.Visible = false;
+        Shown += (_, _) =>
+        {
+            _lblCode.Visible = true;
+            _code.Visible = true;
+            _unlockBtn.Visible = true;
+            _msg.Visible = true;
+            _manage.Visible = false;
+            _code.Focus();
+        };
         FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
     }
 
