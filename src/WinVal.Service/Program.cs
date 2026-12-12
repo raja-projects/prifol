@@ -22,6 +22,7 @@ internal sealed class Svc : ServiceBase
 
     private static void Ensure()
     {
+        if (File.Exists(WinValPaths.StopFlag)) return;
         if (Process.GetProcessesByName("WinVal").Length > 0) return;
 
         var sid = WTSGetActiveConsoleSessionId();
