@@ -7,10 +7,13 @@ if (args.Length == 0) { Usage(); return 1; }
 switch (args[0].ToLowerInvariant())
 {
     case "unlock":  return Unlock();
-    case "lock":    Lock(); return 0;
+    case "lock":    Folders.HideAll(); IconLink.Remove(); return 0;
     case "browser": return Browser();
+    case "add":     return Add(args);
+    case "remove":  return Remove(args);
+    case "list":    return ListAll();
     case "status":
-        Console.WriteLine(Code.IsSet ? "WinVal ready. Folder locked." : "WinVal not set up.");
+        Console.WriteLine(Code.IsSet ? "WinVal ready. Locked." : "WinVal not set up.");
         return 0;
     default: Usage(); return 1;
 }
@@ -18,17 +21,35 @@ switch (args[0].ToLowerInvariant())
 static int Unlock()
 {
     if (!Ask()) return 1;
-    var d = new DirectoryInfo(WinValPaths.StoreDir);
-    if (d.Exists) d.Attributes &= ~(FileAttributes.Hidden | FileAttributes.System);
-    Process.Start(new ProcessStartInfo("explorer.exe", WinValPaths.StoreDir) { UseShellExecute = true });
+    Folders.ShowAll();
+    foreach (var p in Folders.Load())
+        if (Directory.Exists(p))
+            Process.Start(new ProcessStartInfo("explorer.exe", p) { UseShellExecute = true });
     return 0;
 }
 
-static void Lock()
+static int Add(string[] a)
 {
-    var d = new DirectoryInfo(WinValPaths.StoreDir);
-    if (d.Exists) d.Attributes |= FileAttributes.Hidden | FileAttributes.System;
-    IconLink.Remove();
+    if (a.Length < 2) { Console.WriteLine("Usage: wv add \"D:\\Folder\""); return 1; }
+    if (!Ask()) return 1;
+    Console.WriteLine(Folders.Add(a[1]) ? "Added and hidden." : "Folder not found.");
+    return 0;
+}
+
+static int Remove(string[] a)
+{
+    if (a.Length < 2) { Console.WriteLine("Usage: wv remove \"D:\\Folder\""); return 1; }
+    if (!Ask()) return 1;
+    Console.WriteLine(Folders.Remove(a[1]) ? "Removed and shown." : "Not in the list.");
+    return 0;
+}
+
+static int ListAll()
+{
+    var l = Folders.Load();
+    if (l.Count == 0) { Console.WriteLine("No folders."); return 0; }
+    foreach (var p in l) Console.WriteLine((Directory.Exists(p) ? "ok   " : "gone ") + p);
+    return 0;
 }
 
 static int Browser()
@@ -74,8 +95,11 @@ static bool Ask()
 
 static void Usage()
 {
-    Console.WriteLine("wv unlock   open the folder");
-    Console.WriteLine("wv lock     hide the folder");
-    Console.WriteLine("wv browser  open the private browser");
-    Console.WriteLine("wv status   show state");
+    Console.WriteLine("wv unlock          unlock all folders");
+    Console.WriteLine("wv lock            hide all folders");
+    Console.WriteLine("wv add \"D:\\X\"     add a folder");
+    Console.WriteLine("wv remove \"D:\\X\"  remove a folder");
+    Console.WriteLine("wv list            show the list");
+    Console.WriteLine("wv browser         private browser");
+    Console.WriteLine("wv status          state");
 }
