@@ -1,0 +1,22 @@
+WinVal - quick start
+
+1. Right-click WinVal.Setup.exe, Run as administrator
+2. More info, Run anyway, if Windows warns
+3. Type a code (8+ characters, letters and numbers), confirm it
+4. WRITE DOWN THE RECOVERY KEY. Keep it safe.
+5. Click OK
+
+To open WinVal later:
+  - press Windows key, type cmd, Enter
+  - type: wv
+  - type your code
+
+There is no tray icon and no desktop icon. That is on purpose.
+
+Add folders with the Add folder button.
+Lock everything with Lock all.
+
+Stop WinVal:  wv exit
+Uninstall:   Settings, Apps, WinVal, Uninstall
+
+Full guide: USAGE.md
