@@ -95,7 +95,7 @@ static void InstallVeraCrypt()
         return;
     }
 
-    var msi = Path.Combine(AppContext.BaseDirectory, "VeraCrypt.msi");
+    var msi = Path.Combine(AppContext.BaseDirectory, "engine.msi");
     if (!File.Exists(msi)) { Console.WriteLine("  msi missing"); return; }
 
     var log = Path.Combine(Path.GetTempPath(), "winval-vc.log");
