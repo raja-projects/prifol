@@ -1,6 +1,10 @@
 name: build
 on: [push, workflow_dispatch]
 
+concurrency:
+  group: build-main
+  cancel-in-progress: true
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -16,7 +20,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
       - name: selftest
-        run: .\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe --selftest
+        shell: powershell
+        run: |
+          .\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe --selftest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: package
         shell: powershell
         run: |
