@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>wv</AssemblyName>
+    <FileDescription>WinVal command line</FileDescription>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinVal.Shared\WinVal.Shared.csproj" />
+    <ProjectReference Include="..\WinVal.App\WinVal.App.csproj" />
+  </ItemGroup>
+</Project>
