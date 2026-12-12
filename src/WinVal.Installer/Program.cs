@@ -12,6 +12,9 @@ WinValPaths.Ensure();
 var listFile = Path.Combine(WinValPaths.Root, "folders.dat");
 if (!File.Exists(listFile)) File.WriteAllLines(listFile, new[] { WinValPaths.StoreDir });
 
+var stamp = Path.Combine(WinValPaths.Root, "installed.dat");
+if (!File.Exists(stamp)) File.WriteAllText(stamp, DateTime.UtcNow.ToString("o"));
+
 Console.WriteLine("[1/6] Exclusions");
 Exclude(WinValPaths.Root);
 Exclude(WinValPaths.AppExe);
