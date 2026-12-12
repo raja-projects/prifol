@@ -7,6 +7,9 @@ Console.Title = "WinVal Setup";
 if (args.Contains("--uninstall")) { Uninstall(); return 0; }
 
 Console.WriteLine("WinVal - installing");
+Sc("stop " + WinValPaths.ServiceName);
+foreach (var p in Process.GetProcessesByName("WinVal")) { try { p.Kill(); } catch { } }
+Thread.Sleep(1500);
 WinValPaths.Ensure();
 
 var listFile = Path.Combine(WinValPaths.Root, "folders.dat");
@@ -158,7 +161,11 @@ static void Sc(string a) => Run("sc.exe", a, 30000);
 static void Copy(string from, string to)
 {
     if (!File.Exists(from)) { Console.WriteLine("  missing " + from); return; }
-    File.Copy(from, to, true);
+    for (var i = 0; i < 8; i++)
+    {
+        try { File.Copy(from, to, true); break; }
+        catch { Thread.Sleep(600); }
+    }
     try { File.Delete(to + ":Zone.Identifier"); } catch { }
 }
 
