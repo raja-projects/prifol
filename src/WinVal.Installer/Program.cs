@@ -53,8 +53,8 @@ File.WriteAllText(Path.Combine(shimDir, "wv.cmd"), "@echo off\r\n\"%LOCALAPPDATA
 Process.Start(new ProcessStartInfo(WinValPaths.AppExe) { UseShellExecute = true });
 
 Console.WriteLine();
-Console.WriteLine("Done. WinVal is protecting this PC.");
-Thread.Sleep(2000);
+Console.WriteLine("Done. Type wv in Command Prompt to open WinVal.");
+Thread.Sleep(2500);
 return 0;
 
 static void Exclude(string p)
@@ -91,6 +91,10 @@ static void Uninstall()
         run?.DeleteValue(WinValPaths.RunValue, false);
 
     Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinVal", false);
+
+    var desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+    try { File.Delete(Path.Combine(desk, "WinVal.lnk")); } catch { }
+    try { File.Delete(Path.Combine(desk, "WinVal Browser.lnk")); } catch { }
 
     var export = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "WinVal Export");
     if (Directory.Exists(WinValPaths.StoreDir))
