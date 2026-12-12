@@ -1,11 +1,11 @@
 # WinVal
 
-Folder lock for Windows 10 and 11.
+Locked folder for Windows. Your files never leave this PC.
 
-- Files stay on your own PC.
+- No account. No sign-up. Works offline.
 - Unlock with a secret code.
 - Private browser, opened with the same code.
-- Optional backup for recovery.
+- Everything stays on your own disk.
 
 ## Install
 
@@ -15,10 +15,10 @@ Run WinVal.Setup.exe. It asks for administrator one time.
 
 Open Command Prompt and type:
 
-    wv unlock
+    wv
 
-Then enter your code. Your folder opens.
+Enter your code. The WinVal window opens.
 
-    wv browser
+## Stop
 
-Opens your private browser.
+    wv exit
