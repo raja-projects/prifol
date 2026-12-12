@@ -41,6 +41,13 @@ jobs:
           $fs = [System.IO.File]::Create("src/WinVal.App/icon.ico")
           $ico.Save($fs)
           $fs.Close()
+      - name: veracrypt
+        shell: powershell
+        run: |
+          $url = "https://launchpad.net/veracrypt/trunk/1.26.7/+download/VeraCrypt_Setup_x64_1.26.7.msi"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Invoke-WebRequest -Uri $url -OutFile dist\VeraCrypt.msi
+          (Get-Item dist\VeraCrypt.msi).Length
       - name: publish
         shell: powershell
         run: |
