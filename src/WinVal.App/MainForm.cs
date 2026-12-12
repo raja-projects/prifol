@@ -4,54 +4,44 @@ namespace WinVal.App;
 
 public sealed class MainForm : Form
 {
-    private readonly Label _lblCode = new() { Text = "Enter your code", Left = 16, Top = 18, AutoSize = true };
-    private readonly TextBox _code = new() { Left = 16, Top = 40, Width = 330, UseSystemPasswordChar = true };
-    private readonly Button _unlockBtn = new() { Text = "Unlock", Left = 264, Top = 70, Width = 82 };
-    private readonly Label _msg = new() { Left = 16, Top = 74, AutoSize = true, ForeColor = Color.Firebrick };
-    private readonly Panel _manage = new() { Left = 0, Top = 108, Width = 368, Height = 150, Visible = false };
-    private readonly Label _state = new() { Left = 16, Top = 8, AutoSize = true };
-    private readonly Label _lic = new() { Left = 16, Top = 30, AutoSize = true, ForeColor = SystemColors.GrayText };
+    private readonly Label _lblCode = new() { Text = "Enter your code", Left = 16, Top = 14, AutoSize = true };
+    private readonly TextBox _code = new() { Left = 16, Top = 36, Width = 320, UseSystemPasswordChar = true };
+    private readonly Button _unlockBtn = new() { Text = "Unlock", Left = 254, Top = 64, Width = 82 };
+    private readonly Label _msg = new() { Left = 16, Top = 68, AutoSize = true, ForeColor = Color.Firebrick };
+    private readonly Label _state = new() { Left = 16, Top = 104, AutoSize = true };
+    private readonly Label _lic = new() { Left = 16, Top = 126, AutoSize = true, ForeColor = SystemColors.GrayText };
+    private readonly Button _create = new() { Text = "Create vault", Left = 16, Top = 152, Width = 110, Enabled = false };
+    private readonly Button _open = new() { Text = "Open W:", Left = 134, Top = 152, Width = 90, Enabled = false };
+    private readonly Button _lockAll = new() { Text = "Lock vault", Left = 16, Top = 190, Width = 110, Enabled = false };
+
+    private bool _unlocked;
 
     public MainForm()
     {
         Text = "WinVal";
-        ClientSize = new Size(368, 260);
+        ClientSize = new Size(368, 232);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
 
         _unlockBtn.Click += (_, _) => TryUnlock();
+        _create.Click += (_, _) => CreateVault();
+        _open.Click += (_, _) => OpenDrive();
+        _lockAll.Click += (_, _) => Close();
+
         Controls.Add(_lblCode);
         Controls.Add(_code);
         Controls.Add(_unlockBtn);
         Controls.Add(_msg);
+        Controls.Add(_state);
+        Controls.Add(_lic);
+        Controls.Add(_create);
+        Controls.Add(_open);
+        Controls.Add(_lockAll);
         AcceptButton = _unlockBtn;
 
-        _manage.Controls.Add(_state);
-        _manage.Controls.Add(_lic);
-
-        var create = new Button { Text = "Create vault", Left = 16, Top = 56, Width = 110 };
-        create.Click += (_, _) => CreateVault();
-        var open = new Button { Text = "Open W:", Left = 134, Top = 56, Width = 90 };
-        open.Click += (_, _) => OpenDrive();
-        var lockAll = new Button { Text = "Lock vault", Left = 16, Top = 94, Width = 110 };
-        lockAll.Click += (_, _) => Close();
-
-        _manage.Controls.Add(create);
-        _manage.Controls.Add(open);
-        _manage.Controls.Add(lockAll);
-        Controls.Add(_manage);
-
-        _manage.Visible = false;
-        Shown += (_, _) =>
-        {
-            _lblCode.Visible = true;
-            _code.Visible = true;
-            _unlockBtn.Visible = true;
-            _msg.Visible = true;
-            _manage.Visible = false;
-            _code.Focus();
-        };
+        _lic.Text = Licence.Status;
+        _state.Text = "Locked";
         FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
     }
 
@@ -65,9 +55,15 @@ public sealed class MainForm : Form
             return;
         }
 
+        _unlocked = true;
         _msg.Text = "";
         _code.Clear();
-        _manage.Visible = true;
+        _code.Enabled = false;
+        _unlockBtn.Enabled = false;
+        _lblCode.Text = "Unlocked";
+        _create.Enabled = !Vault.Exists;
+        _open.Enabled = true;
+        _lockAll.Enabled = true;
         Reload();
 
         if (Vault.IsMounted) OpenDrive();
@@ -75,14 +71,13 @@ public sealed class MainForm : Form
 
     private void Reload()
     {
-        _lic.Text = Licence.Status;
-        _state.Text = Vault.Exists
-            ? (Vault.IsMounted ? "Vault open at W:" : "Vault locked")
-            : "No vault yet. Click Create vault.";
+        _state.Text = !Vault.Exists ? "No vault yet. Click Create vault."
+            : Vault.IsMounted ? "Vault open at W:" : "Vault locked";
     }
 
     private void CreateVault()
     {
+        if (!_unlocked) { _msg.Text = "Enter your code first."; return; }
         if (Vault.Exists) { MessageBox.Show("A vault already exists."); return; }
 
         using var dlg = new SaveFileDialog
@@ -97,22 +92,26 @@ public sealed class MainForm : Form
         if (size.Length == 0) return;
         if (!int.TryParse(size, out var gb) || gb < 1 || gb > 50) { MessageBox.Show("Enter a number from 1 to 50."); return; }
 
-        var pw = Prompt("Choose a password for the vault:", "");
+        var pw = Prompt("Password for the vault:", "");
         if (pw.Length < 8) { MessageBox.Show("At least 8 characters."); return; }
 
-        if (!Vault.Create(dlg.FileName, gb * 1024, pw))
-        {
-            MessageBox.Show("Could not create the vault. Is the engine installed?");
-            return;
-        }
+        Cursor = Cursors.WaitCursor;
+        var ok = Vault.Create(dlg.FileName, gb * 1024, pw);
+        Cursor = Cursors.Default;
 
+        if (!ok) { MessageBox.Show("Could not create the vault."); return; }
+
+        _create.Enabled = false;
         Reload();
-        MessageBox.Show("Vault created.");
+        MessageBox.Show("Vault created. Click Open W: to add files.");
     }
 
     private void OpenDrive()
     {
-        if (!Vault.IsMounted) { MessageBox.Show("Unlock the vault first."); return; }
+        if (!_unlocked) { _msg.Text = "Enter your code first."; return; }
+        if (!Vault.Exists) { MessageBox.Show("No vault yet. Click Create vault first."); return; }
+        if (!Vault.IsMounted) { MessageBox.Show("Unlock again to open the vault."); return; }
+
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", Vault.Letter + "\\")
         { UseShellExecute = true });
     }
