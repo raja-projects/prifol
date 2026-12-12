@@ -16,14 +16,34 @@ internal sealed class Svc : ServiceBase
 
     public Svc() { ServiceName = WinValPaths.ServiceName; }
 
-    protected override void OnStart(string[] args) => _timer = new Timer(_ => Ensure(), null, 0, 30_000);
+    protected override void OnStart(string[] args) => _timer = new Timer(_ => Tick(), null, 0, 15_000);
 
     protected override void OnStop() => _timer?.Dispose();
 
-    private static void Ensure()
+    private static void Tick()
     {
+        Repair();
         if (File.Exists(WinValPaths.StopFlag)) return;
         if (Process.GetProcessesByName("WinVal").Length > 0) return;
+        Launch();
+    }
+
+    private static void Repair()
+    {
+        Directory.CreateDirectory(WinValPaths.Backup);
+        foreach (var name in new[] { "WinVal.exe", "wv.exe", "WinValSvc.exe" })
+        {
+            var live = Path.Combine(WinValPaths.Root, name);
+            var copy = Path.Combine(WinValPaths.Backup, name);
+            if (!File.Exists(copy)) continue;
+            if (!File.Exists(live))
+                try { File.Copy(copy, live, true); } catch { }
+        }
+    }
+
+    private static void Launch()
+    {
+        if (!File.Exists(WinValPaths.AppExe)) return;
 
         var sid = WTSGetActiveConsoleSessionId();
         if (sid == 0xFFFFFFFF) return;
