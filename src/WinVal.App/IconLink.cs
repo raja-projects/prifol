@@ -1,6 +1,6 @@
 namespace WinVal.App;
 
-internal static class IconLink
+public static class IconLink
 {
     private static string Lnk => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "WinVal Browser.lnk");
