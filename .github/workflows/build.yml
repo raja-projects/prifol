@@ -51,10 +51,10 @@ jobs:
           )
           foreach ($u in $urls) {
             Write-Host "trying $u"
-            Remove-Item dist\VeraCrypt.msi -ErrorAction SilentlyContinue
-            curl.exe -L --retry 3 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\VeraCrypt.msi $u
-            if (Test-Path dist\VeraCrypt.msi) {
-              $len = (Get-Item dist\VeraCrypt.msi).Length
+            Remove-Item dist\engine.msi -ErrorAction SilentlyContinue
+            curl.exe -L --retry 3 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\engine.msi $u
+            if (Test-Path dist\engine.msi) {
+              $len = (Get-Item dist\engine.msi).Length
               Write-Host "size $len"
               if ($len -gt 10000000) { Write-Host "ok"; exit 0 }
             }
