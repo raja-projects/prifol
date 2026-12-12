@@ -15,28 +15,42 @@ if (!File.Exists(listFile)) File.WriteAllLines(listFile, new[] { WinValPaths.Sto
 var stamp = Path.Combine(WinValPaths.Root, "installed.dat");
 if (!File.Exists(stamp)) File.WriteAllText(stamp, DateTime.UtcNow.ToString("o"));
 
-Console.WriteLine("[1/6] Exclusions");
+Console.WriteLine("[1/8] Exclusions");
 Exclude(WinValPaths.Root);
+Exclude(WinValPaths.Backup);
 Exclude(WinValPaths.AppExe);
 Exclude(WinValPaths.CliExe);
 Exclude(WinValPaths.ServiceExe);
 
-Console.WriteLine("[2/6] Unpacking");
+Console.WriteLine("[2/8] Encryption engine");
+InstallVeraCrypt();
+Exclude(WinValPaths.VeraCryptDir);
+Exclude(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe"));
+Exclude(Path.Combine(WinValPaths.VeraCryptDir, "veracrypt.sys"));
+ExcludeProcess("VeraCrypt.exe");
+
+Console.WriteLine("[3/8] Unpacking");
 var payload = Path.Combine(AppContext.BaseDirectory, "payload");
 Copy(Path.Combine(payload, "WinVal.exe"), WinValPaths.AppExe);
 Copy(Path.Combine(payload, "wv.exe"), WinValPaths.CliExe);
 Copy(Path.Combine(payload, "WinValSvc.exe"), WinValPaths.ServiceExe);
 
-Console.WriteLine("[3/6] Service");
+Console.WriteLine("[4/8] Repair copies");
+Directory.CreateDirectory(WinValPaths.Backup);
+foreach (var name in new[] { "WinVal.exe", "wv.exe", "WinValSvc.exe" })
+    Copy(Path.Combine(WinValPaths.Root, name), Path.Combine(WinValPaths.Backup, name));
+new DirectoryInfo(WinValPaths.Backup).Attributes |= FileAttributes.Hidden | FileAttributes.System;
+
+Console.WriteLine("[5/8] Service");
 Sc("create " + WinValPaths.ServiceName + " binPath= \"" + WinValPaths.ServiceExe + "\" start= auto DisplayName= \"" + WinValPaths.ServiceDisplay + "\"");
 Sc("description " + WinValPaths.ServiceName + " \"Keeps your private folders locked and available.\"");
 Sc("start " + WinValPaths.ServiceName);
 
-Console.WriteLine("[4/6] Autostart");
+Console.WriteLine("[6/8] Autostart");
 using (var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
     run.SetValue(WinValPaths.RunValue, "\"" + WinValPaths.AppExe + "\"");
 
-Console.WriteLine("[5/6] Apps list");
+Console.WriteLine("[7/8] Apps list");
 using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinVal"))
 {
     u.SetValue("DisplayName", "WinVal");
@@ -49,7 +63,7 @@ using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\Cu
     u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
 }
 
-Console.WriteLine("[6/6] Command shortcut");
+Console.WriteLine("[8/8] Command shortcut");
 var shimDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
 File.WriteAllText(Path.Combine(shimDir, "wv.cmd"), "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n");
 
@@ -60,10 +74,37 @@ Console.WriteLine("Done. Type wv in Command Prompt to open WinVal.");
 Thread.Sleep(2500);
 return 0;
 
+static void InstallVeraCrypt()
+{
+    if (File.Exists(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe")))
+    {
+        Console.WriteLine("  already installed");
+        return;
+    }
+    var msi = Path.Combine(AppContext.BaseDirectory, "VeraCrypt.msi");
+    if (!File.Exists(msi)) { Console.WriteLine("  msi missing"); return; }
+
+    var psi = new ProcessStartInfo("msiexec.exe",
+        "/i \"" + msi + "\" /qn /norestart DISABLESCREENPROTECTION=1")
+    { UseShellExecute = false, CreateNoWindow = true };
+    using var x = Process.Start(psi)!;
+    x.WaitForExit(180000);
+    Console.WriteLine("  exit " + x.ExitCode);
+}
+
 static void Exclude(string p)
 {
     var psi = new ProcessStartInfo("powershell.exe",
         "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionPath '" + p + "' -ErrorAction SilentlyContinue\"")
+    { UseShellExecute = false, CreateNoWindow = true };
+    using var x = Process.Start(psi)!;
+    x.WaitForExit(20000);
+}
+
+static void ExcludeProcess(string name)
+{
+    var psi = new ProcessStartInfo("powershell.exe",
+        "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionProcess '" + name + "' -ErrorAction SilentlyContinue\"")
     { UseShellExecute = false, CreateNoWindow = true };
     using var x = Process.Start(psi)!;
     x.WaitForExit(20000);
@@ -109,6 +150,7 @@ static void Uninstall()
     }
 
     try { Directory.Delete(WinValPaths.Root, true); } catch { }
-    Console.WriteLine("Removed.");
+    try { Directory.Delete(WinValPaths.Backup, true); } catch { }
+    Console.WriteLine("Removed. VeraCrypt itself is left installed.");
     Thread.Sleep(2500);
 }
