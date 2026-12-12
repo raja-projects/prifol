@@ -100,15 +100,37 @@ static void InstallVeraCrypt()
 
     var log = Path.Combine(Path.GetTempPath(), "winval-vc.log");
     var code = Run("msiexec.exe",
-        "/i \"" + msi + "\" /qn /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 /l*v \"" + log + "\"", 240000);
+        "/i \"" + msi + "\" /qn /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 INSTALLDIR=\"" + WinValPaths.VeraCryptDir + "\" /l*v \"" + log + "\"", 240000);
     Console.WriteLine("  exit " + code);
+    HideEngineEntry();
 
     if (code != 0 && code != 3010)
     {
         code = Run("msiexec.exe",
-            "/i \"" + msi + "\" /qb /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1", 300000);
+            "/i \"" + msi + "\" /qb /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 INSTALLDIR=\"" + WinValPaths.VeraCryptDir + "\"", 300000);
         Console.WriteLine("  retry exit " + code);
     }
+}
+
+static void HideEngineEntry()
+{
+    try
+    {
+        foreach (var root in new[] { @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" })
+        {
+            using var k = Registry.LocalMachine.OpenSubKey(root, true);
+            if (k is null) continue;
+            foreach (var name in k.GetSubKeyNames())
+            {
+                using var sub = k.OpenSubKey(name);
+                var dn = sub?.GetValue("DisplayName") as string;
+                if (dn != null && dn.StartsWith("VeraCrypt", StringComparison.OrdinalIgnoreCase))
+                    try { k.DeleteSubKeyTree(name, false); } catch { }
+            }
+        }
+        Console.WriteLine("  entry hidden");
+    }
+    catch { }
 }
 
 static int Run(string exe, string a, int ms)
