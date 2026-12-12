@@ -12,8 +12,9 @@ switch (args[0].ToLowerInvariant())
     case "add":     return Add(args);
     case "remove":  return Remove(args);
     case "list":    return ListAll();
+    case "exit":    return Stop();
     case "status":
-        Console.WriteLine(Code.IsSet ? "WinVal ready. Locked." : "WinVal not set up.");
+        Console.WriteLine(Code.IsSet ? "WinVal ready." : "WinVal not set up.");
         return 0;
     default: Usage(); return 1;
 }
@@ -22,6 +23,15 @@ static int Panel()
 {
     if (!File.Exists(WinValPaths.AppExe)) return 1;
     Process.Start(new ProcessStartInfo(WinValPaths.AppExe, "--panel") { UseShellExecute = false });
+    return 0;
+}
+
+static int Stop()
+{
+    File.WriteAllText(WinValPaths.StopFlag, "1");
+    foreach (var p in Process.GetProcessesByName("WinVal"))
+        try { p.Kill(); } catch { }
+    Console.WriteLine("WinVal stopped. Type wv to start again.");
     return 0;
 }
 
@@ -72,6 +82,7 @@ static void Usage()
 {
     Console.WriteLine("wv                 open the panel");
     Console.WriteLine("wv lock            hide everything");
+    Console.WriteLine("wv exit            stop WinVal");
     Console.WriteLine("wv add \"D:\\X\"     add a folder");
     Console.WriteLine("wv remove \"D:\\X\"  remove a folder");
     Console.WriteLine("wv list            show folders");
