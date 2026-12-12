@@ -31,7 +31,8 @@ internal sealed class Svc : ServiceBase
         try
         {
             if (!DuplicateTokenEx(tok, 0x02000000, IntPtr.Zero, 2, 1, out var dup)) return;
-            var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+            var si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf<STARTUPINFO>();
             si.lpDesktop = "winsta0\\default";
             CreateProcessAsUser(dup, WinValPaths.AppExe, null, IntPtr.Zero, IntPtr.Zero,
                 false, 0x00000008, IntPtr.Zero, WinValPaths.Root, ref si, out _);
@@ -49,7 +50,13 @@ internal sealed class Svc : ServiceBase
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFO
     {
-        public int cb; public string? r1, r2, r3; public int x, y, w, h, cx, cy, fx, fy, fill;
-        public int flags; public short s1, s2; public IntPtr r4, i1, o1, o2; public int cp;
+        public int cb;
+        public string? lpReserved;
+        public string? lpDesktop;
+        public string? lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
     }
 }
