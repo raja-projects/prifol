@@ -23,7 +23,7 @@ public static class WinValPaths
     public static string StopFlag   => Path.Combine(Root, "stopped.flag");
 
     public static string VeraCryptDir => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VeraCrypt");
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WinVal Engine");
 
     public static void Ensure()
     {
