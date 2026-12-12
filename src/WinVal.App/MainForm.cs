@@ -4,45 +4,43 @@ namespace WinVal.App;
 
 public sealed class MainForm : Form
 {
-    private readonly Panel _unlockView = new() { Dock = DockStyle.Fill };
-    private readonly Panel _manageView = new() { Dock = DockStyle.Fill, Visible = false };
-    private readonly TextBox _code = new() { Left = 16, Top = 46, Width = 330, UseSystemPasswordChar = true };
-    private readonly Label _msg = new() { Left = 16, Top = 80, AutoSize = true, ForeColor = Color.Firebrick };
-    private readonly Label _state = new() { Left = 16, Top = 12, AutoSize = true };
-    private readonly Label _lic = new() { Left = 16, Top = 34, AutoSize = true, ForeColor = SystemColors.GrayText };
+    private readonly Label _lblCode = new() { Text = "Enter your code", Left = 16, Top = 18, AutoSize = true };
+    private readonly TextBox _code = new() { Left = 16, Top = 40, Width = 330, UseSystemPasswordChar = true };
+    private readonly Button _unlockBtn = new() { Text = "Unlock", Left = 264, Top = 70, Width = 82 };
+    private readonly Label _msg = new() { Left = 16, Top = 74, AutoSize = true, ForeColor = Color.Firebrick };
+    private readonly Panel _manage = new() { Left = 0, Top = 108, Width = 368, Height = 150, Visible = false };
+    private readonly Label _state = new() { Left = 16, Top = 8, AutoSize = true };
+    private readonly Label _lic = new() { Left = 16, Top = 30, AutoSize = true, ForeColor = SystemColors.GrayText };
 
     public MainForm()
     {
         Text = "WinVal";
-        ClientSize = new Size(368, 220);
+        ClientSize = new Size(368, 260);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
 
-        _unlockView.Controls.Add(new Label { Text = "Enter your code", Left = 16, Top = 20, AutoSize = true });
-        _unlockView.Controls.Add(_code);
-        var unlockBtn = new Button { Text = "Unlock", Left = 264, Top = 76, Width = 82 };
-        unlockBtn.Click += (_, _) => TryUnlock();
-        _unlockView.Controls.Add(unlockBtn);
-        _unlockView.Controls.Add(_msg);
+        _unlockBtn.Click += (_, _) => TryUnlock();
+        Controls.Add(_lblCode);
+        Controls.Add(_code);
+        Controls.Add(_unlockBtn);
+        Controls.Add(_msg);
+        AcceptButton = _unlockBtn;
 
-        _manageView.Controls.Add(_state);
-        _manageView.Controls.Add(_lic);
+        _manage.Controls.Add(_state);
+        _manage.Controls.Add(_lic);
 
-        var create = new Button { Text = "Create vault", Left = 16, Top = 70, Width = 110 };
+        var create = new Button { Text = "Create vault", Left = 16, Top = 56, Width = 110 };
         create.Click += (_, _) => CreateVault();
-        var open = new Button { Text = "Open W:", Left = 134, Top = 70, Width = 90 };
+        var open = new Button { Text = "Open W:", Left = 134, Top = 56, Width = 90 };
         open.Click += (_, _) => OpenDrive();
-        var lockAll = new Button { Text = "Lock vault", Left = 16, Top = 108, Width = 110 };
+        var lockAll = new Button { Text = "Lock vault", Left = 16, Top = 94, Width = 110 };
         lockAll.Click += (_, _) => Close();
 
-        _manageView.Controls.Add(create);
-        _manageView.Controls.Add(open);
-        _manageView.Controls.Add(lockAll);
-
-        Controls.Add(_manageView);
-        Controls.Add(_unlockView);
-        _unlockView.BringToFront();
+        _manage.Controls.Add(create);
+        _manage.Controls.Add(open);
+        _manage.Controls.Add(lockAll);
+        Controls.Add(_manage);
 
         FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
     }
@@ -51,24 +49,21 @@ public sealed class MainForm : Form
     {
         if (!Code.Verify(_code.Text)) { _msg.Text = "Wrong code."; _code.Clear(); return; }
 
-        if (!Vault.Exists)
+        if (Vault.Exists && !Vault.Mount(_code.Text))
         {
-            _msg.Text = "";
-            _code.Clear();
-            _unlockView.Visible = false;
-            _manageView.Visible = true;
-            Reload();
+            _msg.Text = "Could not open the vault.";
             return;
         }
 
-        if (!Vault.Mount(_code.Text)) { _msg.Text = "Could not open the vault."; return; }
-
         _msg.Text = "";
         _code.Clear();
-        _unlockView.Visible = false;
-        _manageView.Visible = true;
+        _lblCode.Visible = false;
+        _code.Visible = false;
+        _unlockBtn.Visible = false;
+        _manage.Visible = true;
         Reload();
-        OpenDrive();
+
+        if (Vault.IsMounted) OpenDrive();
     }
 
     private void Reload()
