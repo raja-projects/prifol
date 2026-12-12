@@ -22,8 +22,8 @@ jobs:
       - name: selftest
         shell: powershell
         run: |
-          .\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe --selftest
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $p = Start-Process -FilePath ".\src\WinVal.App\bin\Release\net8.0-windows\WinVal.exe" -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit 1 }
       - name: package
         shell: powershell
         run: |
