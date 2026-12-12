@@ -23,6 +23,7 @@ Exclude(WinValPaths.CliExe);
 Exclude(WinValPaths.ServiceExe);
 
 Console.WriteLine("[2/8] Encryption engine");
+FastStartupOff();
 InstallVeraCrypt();
 Exclude(WinValPaths.VeraCryptDir);
 Exclude(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe"));
