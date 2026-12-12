@@ -72,5 +72,7 @@ jobs:
           Copy-Item "$cli\wv.exe" dist\payload\
           Copy-Item "$svc\WinValSvc.exe" dist\payload\
           Copy-Item "$ins\WinVal.Setup.exe" dist\WinVal.Setup.exe
+          Copy-Item "GETTING-STARTED.txt" dist\
+          Copy-Item "USAGE.md" dist\
       - uses: actions/upload-artifact@v4
         with: { name: winval-setup, path: dist }
