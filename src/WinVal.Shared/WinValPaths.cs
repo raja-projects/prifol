@@ -17,6 +17,7 @@ public static class WinValPaths
     public static string StoreDir   => Path.Combine(Root, "store");
     public static string BrowserDir => Path.Combine(Root, "browse");
     public static string LogsDir    => Path.Combine(Root, "logs");
+    public static string StopFlag   => Path.Combine(Root, "stopped.flag");
 
     public static void Ensure()
     {
