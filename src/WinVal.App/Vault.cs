@@ -39,10 +39,16 @@ public static class Vault
         return true;
     }
 
-    public static void Dismount()
+    public static bool DriveLetterInUse => Directory.GetLogicalDrives()
+        .Contains(Letter + "\\", StringComparer.OrdinalIgnoreCase);
+
+    public static bool TryDismount()
     {
-        if (!File.Exists(Vc)) return;
-        Run("/dismount " + Letter + " /q /s /f", 120000);
+        if (!IsMounted) return true;
+        if (!File.Exists(Vc)) return false;
+        try { return Run("/dismount " + Letter + " /q /s", 120000) == 0 && !IsMounted; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     private static int Run(string a, int ms)

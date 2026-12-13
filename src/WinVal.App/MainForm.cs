@@ -15,6 +15,7 @@ public sealed class MainForm : Form
     private readonly Button _lockAll = new() { Text = "Lock vault", Left = 16, Top = 190, Width = 110, Enabled = false };
 
     private bool _unlocked;
+    private readonly VaultCloseGuard _vaultClose = new();
 
     public MainForm()
     {
@@ -42,17 +43,36 @@ public sealed class MainForm : Form
 
         _lic.Text = Licence.Status;
         _state.Text = "Locked";
-        FormClosing += (_, _) => { Vault.Dismount(); IconLink.Remove(); };
+        FormClosing += (_, e) =>
+        {
+            if (!_vaultClose.TryClose(() => Vault.IsMounted, Vault.TryDismount))
+            {
+                e.Cancel = true;
+                MessageBox.Show(this, "The vault is still open. Close files and windows using it, then try again.",
+                    "Vault remains unlocked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            IconLink.Remove();
+        };
     }
 
     private void TryUnlock()
     {
         if (!Code.Verify(_code.Text)) { _msg.Text = "Wrong code."; _code.Clear(); return; }
 
-        if (Vault.Exists && !Vault.Mount(_code.Text))
+        if (Vault.Exists)
         {
-            _msg.Text = "Could not open the vault.";
-            return;
+            if (Vault.DriveLetterInUse)
+            {
+                _msg.Text = "Drive W: is already in use.";
+                return;
+            }
+            if (!Vault.Mount(_code.Text))
+            {
+                _msg.Text = "Could not open the vault.";
+                return;
+            }
+            _vaultClose.RecordSuccessfulMount();
         }
 
         _unlocked = true;
