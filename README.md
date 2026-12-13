@@ -22,3 +22,6 @@ Enter your code. The WinVal window opens.
 ## Stop
 
     wv exit
+
+Review note: the copy-only backup component is not part of the installed app.
+See SAFE-FILE-OPERATIONS.md for scope and synthetic test instructions.

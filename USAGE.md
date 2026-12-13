@@ -59,3 +59,6 @@ Everything in your store folder is copied to `Documents\WinVal Export` first.
 ## If you forget the code
 
 Use your recovery key. Keep it safe - without the code or the key, the folders stay hidden.
+
+Review note: the copy-only backup component is not part of the installed app.
+See SAFE-FILE-OPERATIONS.md for scope and synthetic test instructions.
