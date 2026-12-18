@@ -74,6 +74,7 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
             throw new IOException("Journal is not bound to the exact requested source and move.");
         VerifiedFlatFolderMove.ValidateTree(saved.State.Original);
         if (saved.State.Destination is not null) VerifiedFlatFolderMove.VerifyCopy(saved.State.Original, saved.State.Destination);
+        VerifiedMoveRollback.ValidateEvidence(saved.State);
         return saved.State;
     }
 
@@ -196,10 +197,29 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         MarkForRemoval(stage);
     }
 
+    // No partial user files are ever removed by terminal marker cleanup.
+    public void PruneEmptyTerminalStage()
+    {
+        if (Read()?.Phase != FolderMovePhase.RolledBack)
+            throw new IOException("A verified rollback is required before pruning terminal staging.");
+        ClearStaging(onlyEmptyPayload: true);
+    }
+
+    public static bool IsKnownResolvedTombstone(string path)
+    {
+        string name = Path.GetFileName(path);
+        return name.StartsWith("resolved-", StringComparison.Ordinal) &&
+            Guid.TryParseExact(name[9..], "N", out Guid id) && id != Guid.Empty && name[9..] == id.ToString("N");
+    }
+
     // The caller has verified completion or established that no destination or recovery folder exists.
     public void ClearResolved()
     {
         CheckBoundDirectory();
+        var terminal = Read();
+        if (terminal?.Phase == FolderMovePhase.RolledBack && terminal.Rollback is null &&
+            terminal.VaultCleanup?.Complete != true)
+            throw new IOException("The exact redundant vault copy was not confirmed gone; the rollback receipt was retained.");
         ClearStaging(onlyEmptyPayload: true);
         if (Directory.GetFileSystemEntries(_operationDirectory).Any(p => !IsResolvedShellEntry(Path.GetFileName(p))))
             throw new IOException("Unexpected move journal contents; WinVal left them in place.");
@@ -228,12 +248,12 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
             using var parent = OpenBound(mount, root, directory: true, access: 0x80, share: 3);
             using var dir = OpenBound(mount, path, directory: true, access: 0x10080, share: 3);
             bool KnownOnly() => Directory.EnumerateFileSystemEntries(path).All(p => resolved
-                ? IsResolvedShellEntry(Path.GetFileName(p)) : Path.GetFileName(p) == "writer.lock");
+                ? IsResolvedShellEntry(Path.GetFileName(p)) : IsUnstartedShellEntry(Path.GetFileName(p)));
             if (!KnownOnly()) return false;
 
             // Acquire the exact existing writer lock exclusively, or create it exclusively.
             // The move has no source/destination changes before durable CopyIntent. With an
-            // active name, no state, no candidate, no stage and no legacy root stage, this
+            // active name, no durable state, no stage and no legacy root stage, this
             // can only be the initialization shell. A live writer prevents acquisition.
             string writerPath = Path.Combine(path, "writer.lock");
             using (var writer = OpenBound(mount, writerPath, directory: false, access: 0x10080, share: 0,
@@ -244,8 +264,8 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
                     return false;
                 var entries = Directory.GetFileSystemEntries(path)
                     .Where(p => Path.GetFileName(p) != "writer.lock").ToArray();
-                if (!resolved && entries.Length != 0) return false;
-                if (entries.Any(p => !IsResolvedShellEntry(Path.GetFileName(p)))) return false;
+                if (entries.Any(p => !(resolved ? IsResolvedShellEntry(Path.GetFileName(p)) :
+                    IsUnstartedShellEntry(Path.GetFileName(p))))) return false;
                 var files = new List<SafeFileHandle>();
                 try
                 {
@@ -264,6 +284,9 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
             return false;
         }
     }
+
+    private static bool IsUnstartedShellEntry(string? name) =>
+        name != "movejournal.json" && IsResolvedShellEntry(name);
 
     private static bool IsResolvedShellEntry(string? name) =>
         name is "movejournal.json" or "writer.lock" ||
@@ -352,11 +375,13 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     {
         if (evidence.Operation != _operation || evidence.Version != 1)
             throw new IOException("Unexpected move identity.");
+        VerifiedMoveRollback.ValidateEvidence(evidence);
         CheckBoundDirectory();
         FolderMoveState? latest = Read();
-        if (latest is not null && (latest.Phase > evidence.Phase || latest.ConfirmedRetired > evidence.ConfirmedRetired ||
-            !SameTree(latest.Original, evidence.Original) ||
-            latest.Destination is not null && (evidence.Destination is null || !SameTree(latest.Destination, evidence.Destination))))
+        if (latest is not null && (VerifiedMoveRollback.PhaseOrder(latest.Phase) > VerifiedMoveRollback.PhaseOrder(evidence.Phase) ||
+            latest.ConfirmedRetired > evidence.ConfirmedRetired || !SameTree(latest.Original, evidence.Original) ||
+            latest.Destination is not null && (evidence.Destination is null || !SameTree(latest.Destination, evidence.Destination)) ||
+            !RollbackIsMonotonic(latest.Rollback, evidence.Rollback) || !VaultCleanupIsMonotonic(latest.VaultCleanup, evidence.VaultCleanup)))
             throw new IOException("Move evidence is not monotonic.");
         string candidate = Path.Combine(_operationDirectory, "journal-" + Guid.NewGuid().ToString("N") + ".tmp");
         using (var file = new FileStream(candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
@@ -395,7 +420,42 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     private static bool SameState(FolderMoveState a, FolderMoveState b) =>
         a.Version == b.Version && a.Operation == b.Operation && a.Phase == b.Phase &&
         a.ConfirmedRetired == b.ConfirmedRetired && a.PendingEntry == b.PendingEntry && SameTree(a.Original, b.Original) &&
-        (a.Destination is null ? b.Destination is null : b.Destination is not null && SameTree(a.Destination, b.Destination));
+        (a.Destination is null ? b.Destination is null : b.Destination is not null && SameTree(a.Destination, b.Destination)) &&
+        RollbackIsMonotonic(a.Rollback, b.Rollback) && RollbackIsMonotonic(b.Rollback, a.Rollback) &&
+        a.VaultCleanup == b.VaultCleanup;
+
+    private static bool VaultCleanupIsMonotonic(VaultRollbackCleanup? a, VaultRollbackCleanup? b) =>
+        a is null || b is not null && a.Retired <= b.Retired &&
+            (!a.FolderIntent || b.FolderIntent) && (!a.Complete || b.Complete);
+
+    private static bool RollbackIsMonotonic(MoveRollbackEvidence? a, MoveRollbackEvidence? b)
+    {
+        if (a is null) return true;
+        return b is not null && a.ForwardPhase == b.ForwardPhase && a.MissingPrefix == b.MissingPrefix &&
+            a.Stages.SequenceEqual(b.Stages.Take(a.Stages.Length)) &&
+            (a.Ready is null || b.Ready is not null && SameTree(a.Ready, b.Ready));
+    }
+
+    public static bool TryPruneVerifiedRollback(MountedRootLease mount, string directory)
+    {
+        if (!Guid.TryParseExact(Path.GetFileName(directory), "N", out Guid operation) || operation == Guid.Empty)
+            return false;
+        try
+        {
+            string source = ReadRecoverySource(mount, directory, operation);
+            using var journal = new EncryptedFlatMoveJournal(mount, source, operation, existing: true);
+            var state = journal.Read();
+            if (state?.Phase != FolderMovePhase.RolledBack) return false;
+            using var boundary = new WindowsFlatMoveBoundary(mount, source);
+            _ = boundary.CompleteVerifiedRollback(journal);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            System.ComponentModel.Win32Exception or ArgumentException or System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
 
     private static void RequireOrdinaryDirectory(string p)
     {

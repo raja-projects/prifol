@@ -21,6 +21,7 @@ public static class VerifiedUninstallExport
     // The caller must hold the WinVal operation lock and supply a user-controlled existing
     // destination parent on a separate, local NTFS volume, with no untrusted directory writers.
     // The lease must attest the mounted encrypted volume, not a drive letter alone.
+    // This legacy export helper is flat-only; current uninstall uses the recursive UninstallTree.
     public static UninstallExportReceipt Export(IVerifiedVaultLease lease, string folder, string destination,
         IEnumerable<VaultManifestEntry> expected, CancellationToken cancel = default)
     {

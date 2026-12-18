@@ -194,6 +194,8 @@ public sealed class MainForm : Form
                 MessageBox.Show(this, "The folder was moved into the vault.", "WinVal",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
+            else if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
+                ReportRollback(pick.SelectedPath, outcome == FolderMoveOutcome.RolledBackClean);
             else ReportMoveReview(pick.SelectedPath, operation, "The move could not be verified as finished.");
         }
         catch (Exception ex) when (IsMoveRefusal(ex))
@@ -212,6 +214,7 @@ public sealed class MainForm : Form
             using var lease = new MountedRootLease(ObserveVault);
             foreach (string directory in EncryptedFlatMoveJournal.FindOperationDirectories(lease))
             {
+                if (EncryptedFlatMoveJournal.IsKnownResolvedTombstone(directory)) continue; // Discovery already retried safe pruning.
                 string name = Path.GetFileName(directory);
                 if (!Guid.TryParseExact(name, "N", out var operation) || operation == Guid.Empty)
                 {
@@ -223,7 +226,10 @@ public sealed class MainForm : Form
                 try
                 {
                     source = EncryptedFlatMoveJournal.ReadRecoverySource(lease, directory, operation);
-                    if (RunMove(lease, source, operation, existing: true) == FolderMoveOutcome.ReviewRequired)
+                    var outcome = RunMove(lease, source, operation, existing: true);
+                    if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
+                        ReportRollback(source, outcome == FolderMoveOutcome.RolledBackClean);
+                    else if (outcome == FolderMoveOutcome.ReviewRequired)
                         ReportMoveReview(source, operation, "The interrupted move was not verified as finished.");
                 }
                 catch (Exception ex) when (IsMoveRefusal(ex) || ex is System.Text.Json.JsonException)
@@ -250,48 +256,20 @@ public sealed class MainForm : Form
         if (!existing) _ = boundary.ReadExclusiveOrdinaryFlatSource();
         using var journal = new EncryptedFlatMoveJournal(lease, source, operation, existing);
         owned = journal;
-        if (existing && journal.Read()?.Phase == FolderMovePhase.CopyIntent)
-            journal.ClearInterruptedStaging(boundary);
-        try
-        {
-            var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
-            if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered) journal.ClearResolved();
-            else
-            {
-                _ = RestoreIfUnretired(boundary, journal, operation);
-                CleanRefusedMove(boundary, journal, operation);
-            }
-            return outcome;
-        }
-        catch (Exception ex) when (IsMoveRefusal(ex))
-        {
-            bool restored;
-            try
-            {
-                restored = RestoreIfUnretired(boundary, journal, operation);
-                CleanRefusedMove(boundary, journal, operation);
-            }
-            catch (Exception cleanup) when (IsMoveRefusal(cleanup))
-            {
-                throw new IOException(ex.Message + " Move cleanup stopped safely: " + cleanup.Message, ex);
-            }
-            if (restored)
-                throw new IOException("The original folder was restored unchanged. The vault copy was kept for review.", ex);
-            throw;
-        }
+        return MoveRunOrchestrator.Run(boundary, boundary, journal, operation, existing,
+            () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+            () => CleanRefusedMove(boundary, journal, operation),
+            () => boundary.CompleteVerifiedRollback(journal));
     }
 
-    private static bool RestoreIfUnretired(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)
+    private void ReportRollback(string source, bool vaultCopyRemoved)
     {
-        var state = journal.Read();
-        if (state?.Phase is not (FolderMovePhase.RenameIntent or FolderMovePhase.Quarantined or FolderMovePhase.Retiring or FolderMovePhase.FolderRetireIntent) ||
-            state.ConfirmedRetired != 0)
-            return false;
-        // The native boundary only restores an exact complete quarantine. If even one file
-        // was already retired, it leaves both recovery locations intact for an honest report.
-        if (!boundary.TryRestoreUnretired(state.Original, operation)) return false;
-        journal.Flush(state with { Phase = FolderMovePhase.RolledBack, PendingEntry = false });
-        return true;
+        _msg.Text = "Original restored.";
+        string message = vaultCopyRemoved
+            ? "The original folder was restored unchanged. Nothing was left in the vault."
+            : "The full original folder was restored and verified: " + source + Environment.NewLine +
+                "WinVal kept the vault copy and any remaining recovery or earlier work folders.";
+        MessageBox.Show(this, message, "Original verified", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static void CleanRefusedMove(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)

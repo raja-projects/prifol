@@ -1,11 +1,11 @@
 namespace WinVal.VaultOnly;
 
-public enum FolderMovePhase { CopyIntent, CopyProved, RenameIntent, Quarantined, Retiring, FolderRetireIntent, Complete, RolledBack }
+public enum FolderMovePhase { CopyIntent, CopyProved, RenameIntent, Quarantined, Retiring, FolderRetireIntent, Complete, RolledBack, RollbackIntent, RollbackProved }
 
 public sealed record MoveFileIdentity(string Name, ulong FileId, long Size, long ModifiedUtcTicks, string Sha256, bool Directory = false);
 public sealed record MoveTree(uint VolumeSerial, ulong FolderId, MoveFileIdentity[] Entries);
 public sealed record FolderMoveState(int Version, Guid Operation, FolderMovePhase Phase,
-    MoveTree Original, MoveTree? Destination, int ConfirmedRetired, bool PendingEntry);
+    MoveTree Original, MoveTree? Destination, int ConfirmedRetired, bool PendingEntry, MoveRollbackEvidence? Rollback = null, VaultRollbackCleanup? VaultCleanup = null);
 
 public enum TreeLocation { Original, Quarantine, Absent, Ambiguous }
 public sealed record MoveWitness(TreeLocation Location, int MissingPrefix);
@@ -28,7 +28,7 @@ public interface IFlatMoveBoundary : IDisposable
     void RetireEmptyHeldDirectory(MoveTree original);
 }
 
-public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired }
+public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired, RolledBack, RolledBackClean }
 
 public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMoveJournal journal)
 {
@@ -47,7 +47,8 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
         }
         if (state.Version != 1 || state.Operation != operation || !Enum.IsDefined(state.Phase))
             return FolderMoveOutcome.ReviewRequired;
-        if (state.Phase == FolderMovePhase.RolledBack) return FolderMoveOutcome.ReviewRequired;
+        if (state.Phase is FolderMovePhase.RolledBack or FolderMovePhase.RollbackIntent or FolderMovePhase.RollbackProved)
+            return FolderMoveOutcome.ReviewRequired;
         if (state.Phase == FolderMovePhase.CopyIntent)
         {
             // A destination not yet proved by the journal is never adopted automatically.
@@ -157,6 +158,22 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
             if (a.Name != b.Name || a.Directory != b.Directory || a.Size != b.Size || a.ModifiedUtcTicks != b.ModifiedUtcTicks ||
                 !string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal))
                 throw new IOException("Exact file name, timestamp, size and SHA-256 did not match.");
+        }
+    }
+
+    public static void VerifyRestoredTree(MoveTree original, MoveTree restored)
+    {
+        ValidateTree(original); ValidateTree(restored);
+        if (original.VolumeSerial != restored.VolumeSerial || original.Entries.Length != restored.Entries.Length ||
+            original.Entries.Count(f => !f.Directory) != restored.Entries.Count(f => !f.Directory) ||
+            original.Entries.Sum(f => f.Size) != restored.Entries.Sum(f => f.Size))
+            throw new IOException("The reconstructed original has a different volume, file count, or byte total.");
+        for (int i = 0; i < original.Entries.Length; i++)
+        {
+            var a = original.Entries[i]; var b = restored.Entries[i];
+            if (a.Name != b.Name || a.Directory != b.Directory || a.Size != b.Size ||
+                a.ModifiedUtcTicks != b.ModifiedUtcTicks || a.Sha256 != b.Sha256)
+                throw new IOException("The reconstructed relative path, timestamp or SHA-256 did not match.");
         }
     }
 

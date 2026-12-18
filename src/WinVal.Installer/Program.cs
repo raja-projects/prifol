@@ -376,7 +376,8 @@ static UninstallTree.TreeProof ExportMountedContents(string destination, string 
         using var lease = new MountedRootLease(() => Vault.IsMounted
             ? new VaultObservation(VaultStatus.Unlocked, Vault.Letter[0])
             : new VaultObservation(VaultStatus.Locked));
-        if (EncryptedFlatMoveJournal.FindOperationDirectories(lease).Length > 0 ||
+        if (EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(path =>
+                !EncryptedFlatMoveJournal.TryPruneVerifiedRollback(lease, path)) ||
             Directory.EnumerateFileSystemEntries(lease.Root, ".prifol-copy-*", SearchOption.TopDirectoryOnly).Any())
             throw new IOException("There is interrupted move data in the vault. Reopen WinVal to review it before uninstalling.");
         return UninstallTree.Export(lease.Root, destination, (relative, attributes) =>
