@@ -40,6 +40,7 @@ try
     CheckNestedRoundTrip();
     CheckPartialRollback();
     CheckRealOrchestrationBothRefusals();
+    CheckChangedCopyIntentArchive();
     return 0;
 }
 finally
@@ -117,7 +118,8 @@ static void CheckPartialRollback()
     }
 
     var journal = new InMemoryJournal { State = pending };
-    var io = new RollbackBoundary(original) { FailReconstruct = true };
+    using var initial = new RollbackBoundary(original) { FailReconstruct = true };
+    var io = initial;
     Refuse(() => VerifiedMoveRollback.Execute(io, journal));
     Assert(journal.State?.Phase == FolderMovePhase.RollbackIntent && journal.State.Rollback?.Stages.Length == 1 &&
         !io.OriginalPublished && io.RetainedQuarantine && io.RetainedVault, "An interrupted rebuild did not preserve both inputs.");
@@ -125,7 +127,7 @@ static void CheckPartialRollback()
     io.FailAfterPublish = true;
     Refuse(() => VerifiedMoveRollback.Execute(io, journal));
     Assert(journal.State?.Phase == FolderMovePhase.RollbackProved && journal.State.Rollback?.Stages.Length == 2 &&
-        io.OriginalPublished && io.PublishCount == 1,
+        io.OriginalPublished && io.PublishCount == 1 && io.PhysicalStageCount == 1,
         "The work root was not bound durably or the first publication failed.");
     Assert(VerifiedMoveRollback.Execute(io, journal) && journal.State?.Phase == FolderMovePhase.RolledBack &&
         io.PublishCount == 1 && io.RetainedQuarantine && io.RetainedVault,
@@ -134,14 +136,16 @@ static void CheckPartialRollback()
         "A terminal rollback was not independently reverified before retirement.");
 
     journal = new InMemoryJournal { State = pending };
-    io = new RollbackBoundary(original) { FailReconstruct = true };
+    using var unavailable = new RollbackBoundary(original) { FailReconstruct = true };
+    io = unavailable;
     Refuse(() => VerifiedMoveRollback.Execute(io, journal));
     Assert(journal.State?.Phase == FolderMovePhase.RollbackIntent && !io.OriginalPublished &&
         io.RetainedQuarantine && io.RetainedVault,
         "An unavailable required missing file did not leave the inputs protected.");
 
     journal = new InMemoryJournal { State = pending };
-    io = new RollbackBoundary(original) { BlockPublish = true };
+    using var occupied = new RollbackBoundary(original) { BlockPublish = true };
+    io = occupied;
     Refuse(() => VerifiedMoveRollback.Execute(io, journal));
     Assert(journal.State?.Phase == FolderMovePhase.RollbackProved && !io.OriginalPublished &&
         io.RetainedQuarantine && io.RetainedVault,
@@ -185,7 +189,7 @@ static void CheckRealOrchestrationBothRefusals()
                     File.Delete(receipt);
                     journal.State = null;
                     return true;
-                });
+                }, () => throw new Exception("No uncommitted source change was expected."));
             if (result != FolderMoveOutcome.RolledBackClean || journal.Read() is not null || File.Exists(receipt) ||
                 Directory.Exists(vault) || Directory.Exists(quarantined) ||
                 File.ReadAllText(Path.Combine(source, "a.txt")) != "typed immutable bytes")
@@ -194,6 +198,43 @@ static void CheckRealOrchestrationBothRefusals()
         finally { Directory.Delete(temp, recursive: true); }
     }
     Console.WriteLine("PASS MainForm's shared non-exception and catch orchestration after rename: exact source restored, verified duplicate and journal retired.");
+}
+
+static void CheckChangedCopyIntentArchive()
+{
+    string temp = Directory.CreateTempSubdirectory("wv-copy-intent-").FullName;
+    try
+    {
+        var op = Guid.NewGuid();
+        var original = new MoveTree(1, 10, [new("a.txt", 11, 21, 1000, new string('A', 64))]);
+        string active = Directory.CreateDirectory(Path.Combine(temp, "active")).FullName;
+        string stage = Directory.CreateDirectory(Path.Combine(active, "copy-stage")).FullName;
+        File.WriteAllText(Path.Combine(stage, "a.txt"), "partial bytes");
+        string preserved = Path.Combine(temp, "retained-" + op.ToString("N"));
+        string source = Directory.CreateDirectory(Path.Combine(temp, "source")).FullName;
+        File.WriteAllText(Path.Combine(source, "a.txt"), "externally changed");
+        var journal = new InMemoryJournal { State = new(1, op, FolderMovePhase.CopyIntent, original, null, 0, false) };
+        using var boundary = new UiRouteFixtureBoundary(source, Path.Combine(temp, "no-quarantine"), false);
+        int archives = 0;
+        var result = MoveRunOrchestrator.Run(boundary, boundary, journal, op, existing: true,
+            () => throw new SourceChangedAfterCopyException(),
+            () => throw new Exception("Changed source must not run completed cleanup."),
+            () => throw new Exception("Changed source must not discard its partial stage."),
+            () => throw new Exception("Uncommitted copy must not be rolled back."),
+            () =>
+            {
+                Directory.Move(active, preserved);
+                journal.State = null;
+                archives++;
+            });
+        if (archives != 1 || result != FolderMoveOutcome.SourceChangedAfterCopy ||
+            Directory.Exists(active) || journal.Read() is not null ||
+            File.ReadAllText(Path.Combine(source, "a.txt")) != "externally changed" ||
+            File.ReadAllText(Path.Combine(preserved, "copy-stage", "a.txt")) != "partial bytes")
+            throw new Exception("Changed CopyIntent must retire once, without deleting either set of bytes.");
+        Console.WriteLine("PASS changed CopyIntent leaves its stage bytes discoverable outside active recovery.");
+    }
+    finally { Directory.Delete(temp, recursive: true); }
 }
 
 static void CheckNestedRoundTrip()
@@ -291,6 +332,15 @@ static int NativeFixtures()
         string source = Directory.CreateDirectory(Path.Combine(workspace, name + "-" + Guid.NewGuid().ToString("N")[..8])).FullName;
         File.WriteAllText(Path.Combine(source, "seed.txt"), "Native dummy file");
         return source;
+    }
+    static bool HasSimulatedTerminalStop(Exception? ex)
+    {
+        while (ex is not null)
+        {
+            if (ex.Message == "Simulated stop after the rollback was published.") return true;
+            ex = ex.InnerException;
+        }
+        return false;
     }
     try
     {
@@ -411,6 +461,40 @@ static int NativeFixtures()
             !Directory.Exists(Path.Combine(published, "empty", "deeper")) ||
             EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(p => Path.GetFileName(p) == operation.ToString("N")))
             throw new Exception("Native nested recovery, hash, empty folder, or journal cleanup failed.");
+        string changedSource = Seed("ArchiveChanged");
+        var changedOp = Guid.NewGuid();
+        string retainedArchive = EncryptedFlatMoveJournal.RetainedArchivePath(drive, changedOp);
+        inVault.Add(retainedArchive);
+        {
+            using var journal = new EncryptedFlatMoveJournal(lease, changedSource, changedOp, existing: false);
+            using var boundary = new WindowsFlatMoveBoundary(lease, changedSource, journal.BeginStaging, changedOp);
+            var proven = boundary.ReadExclusiveOrdinaryFlatSource();
+            journal.Flush(new(1, changedOp, FolderMovePhase.CopyIntent, proven, null, 0, false));
+            string data = Directory.CreateDirectory(Path.Combine(journal.BeginStaging(), "data")).FullName;
+            File.WriteAllText(Path.Combine(data, "seed.txt"), "partial native bytes");
+        }
+        File.WriteAllText(Path.Combine(changedSource, "seed.txt"), "externally changed");
+        {
+            using var journal = new EncryptedFlatMoveJournal(lease, changedSource, changedOp, existing: true);
+            using var boundary = new WindowsFlatMoveBoundary(lease, changedSource, journal.BeginStaging, changedOp);
+            var result = MoveRunOrchestrator.Run(boundary, boundary, journal, changedOp, existing: true,
+                () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+                () => throw new Exception("A positively changed source must not discard its stage."),
+                () => throw new Exception("Uncommitted copy must not enter terminal rollback cleanup."), journal.ArchiveChangedCopyIntent);
+            if (result != FolderMoveOutcome.SourceChangedAfterCopy)
+                throw new Exception("The original change was not reported.");
+        }
+        if (File.ReadAllText(Path.Combine(changedSource, "seed.txt")) != "externally changed" ||
+            File.ReadAllText(Path.Combine(retainedArchive, "copy-stage", "data", "seed.txt")) != "partial native bytes" ||
+            !File.Exists(Path.Combine(retainedArchive, "movejournal.json")) ||
+            EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(p => Path.GetFileName(p) == changedOp.ToString("N")))
+            throw new Exception("The native archive did not retain the exact stage and retire active recovery.");
+        var expandedArchive = Path.Combine(workspace, "archive-export");
+        _ = UninstallTree.Export(retainedArchive, expandedArchive);
+        if (File.ReadAllText(Path.Combine(expandedArchive, "copy-stage", "data", "seed.txt")) != "partial native bytes")
+            throw new Exception("The retained archive could not be verified through the mirrored export.");
+        Console.WriteLine("PASS actual W: changed source, one-off active receipt retirement, retained encrypted stage, mirrored export.");
+
         string rollbackSource = Seed("Rollback");
         File.WriteAllText(Path.Combine(rollbackSource, "b.txt"), "Second original file");
         var rollbackExpected = VaultManifest.Capture(rollbackSource);
@@ -441,26 +525,55 @@ static int NativeFixtures()
             throw new Exception("Fixture did not reach one exact retired file.");
         // The changed second file is still intact in quarantine. Only b.txt needs to come from the vault.
         File.WriteAllText(Path.Combine(rollbackVault, "seed.txt"), "Changed but not needed for recovery");
+        string? safelyPruned = null, preservedOlder = null;
+        foreach (bool leaveUnknownData in new[] { false, true })
+        {
+            using var journal = new EncryptedFlatMoveJournal(lease, rollbackSource, rollbackOp, existing: true);
+            using var boundary = new WindowsFlatMoveBoundary(lease, rollbackSource, journal.BeginStaging, rollbackOp);
+            var fault = new FaultedRollbackAttempt(boundary, workspace, leaveUnknownData);
+            try
+            {
+                MoveRunOrchestrator.Run(boundary, fault, journal, rollbackOp, existing: true,
+                    () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+                    () => throw new Exception("Partial retirement must not use refusal-only cleanup."),
+                    () => boundary.CompleteVerifiedRollback(journal), journal.ArchiveChangedCopyIntent);
+                throw new Exception("An interrupted older attempt was not stopped.");
+            }
+            catch (IOException ex) when (ex.Message == FaultedRollbackAttempt.Stop || ex.InnerException?.Message == FaultedRollbackAttempt.Stop) { }
+            if (journal.Read()?.Phase != FolderMovePhase.RollbackIntent || fault.CreatedPath is null ||
+                !Directory.Exists(fault.CreatedPath) || Directory.Exists(rollbackSource))
+                throw new Exception("The interrupted attempt was not durably associated with its exact stage.");
+            if (leaveUnknownData) preservedOlder = fault.CreatedPath; else safelyPruned = fault.CreatedPath;
+        }
         {
             using var journal = new EncryptedFlatMoveJournal(lease, rollbackSource, rollbackOp, existing: true);
             using var boundary = new WindowsFlatMoveBoundary(lease, rollbackSource, journal.BeginStaging, rollbackOp);
             try
             {
-                VerifiedMoveRollback.Execute(boundary, new FailTerminalJournal(journal));
+                // This is the actual MainForm path: the forward check first refuses the changed
+                // vault copy. The rollback may still use b.txt, the only file actually retired.
+                MoveRunOrchestrator.Run(boundary, boundary, new FailTerminalJournal(journal), rollbackOp, existing: true,
+                    () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+                    () => throw new Exception("Partial retirement must not use refusal-only cleanup."),
+                    () => boundary.CompleteVerifiedRollback(journal), journal.ArchiveChangedCopyIntent);
                 throw new Exception("The expected publication/receipt cut was not simulated.");
             }
-            catch (IOException ex) when (ex.Message == "Simulated stop after the rollback was published.") { }
+            catch (IOException ex) when (HasSimulatedTerminalStop(ex)) { }
             if (journal.Read()?.Phase != FolderMovePhase.RollbackProved || !VaultManifest.Verify(rollbackSource, rollbackExpected))
                 throw new Exception("A post-publish cut lost exact original data or durable evidence.");
         }
         {
             using var journal = new EncryptedFlatMoveJournal(lease, rollbackSource, rollbackOp, existing: true);
             using var boundary = new WindowsFlatMoveBoundary(lease, rollbackSource, journal.BeginStaging, rollbackOp);
-            if (!VerifiedMoveRollback.Execute(boundary, journal))
-                throw new Exception("The published rollback did not resume idempotently.");
-            var terminal = journal.Read() ?? throw new Exception("The rollback did not leave a terminal receipt.");
-            if (boundary.CompleteVerifiedRollback(journal))
-                throw new Exception("A disputed partial-retirement vault copy must be kept for review.");
+            var retained = new List<string>();
+            var result = MoveRunOrchestrator.Run(boundary, boundary, journal, rollbackOp, existing: true,
+                () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+                () => throw new Exception("A published rollback must resume rather than use refusal-only cleanup."),
+                () => boundary.CompleteVerifiedRollback(journal, retained.Add), journal.ArchiveChangedCopyIntent);
+            if (result != FolderMoveOutcome.RolledBack || !retained.Contains(rollbackVault) || !retained.Contains(quarantine) ||
+                safelyPruned is null || Directory.Exists(safelyPruned) || preservedOlder is null ||
+                !retained.Contains(preservedOlder) || File.ReadAllText(Path.Combine(preservedOlder, "unproved.txt")) != "Do not erase")
+                throw new Exception("Rollback did not safely prune only proven stages and identify the exact retained paths.");
         }
         if (!VaultManifest.Verify(rollbackSource, rollbackExpected) || !Directory.Exists(quarantine) ||
             File.ReadAllText(Path.Combine(rollbackVault, "seed.txt")) != "Changed but not needed for recovery" ||
@@ -481,7 +594,7 @@ static int NativeFixtures()
                 var result = MoveRunOrchestrator.Run(fault, boundary, journal, op, existing: false,
                     () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
                     () => throw new Exception("A confirmed rollback must not use refusal-only cleanup."),
-                    () => boundary.CompleteVerifiedRollback(journal));
+                    () => boundary.CompleteVerifiedRollback(journal), journal.ArchiveChangedCopyIntent);
                 if (result != FolderMoveOutcome.RolledBackClean)
                     throw new Exception("The native MainForm orchestration did not verify an empty-vault rollback.");
             }
@@ -564,30 +677,78 @@ sealed class RefuseAfterRenameBoundary(IFlatMoveBoundary native, bool throws) : 
     public void Dispose() { }
 }
 
-sealed class RollbackBoundary(MoveTree original) : IVerifiedMoveRollbackBoundary
+sealed class FaultedRollbackAttempt(IVerifiedMoveRollbackBoundary native, string sourceParent, bool leaveUnknownData)
+    : IVerifiedMoveRollbackBoundary
 {
-    public bool FailReconstruct, FailAfterPublish, BlockPublish, OriginalPublished;
-    public bool RetainedQuarantine = true, RetainedVault = true;
+    public const string Stop = "Simulated interruption in the older rollback work folder.";
+    public string? CreatedPath { get; private set; }
+    public bool TryRestoreUnretired(MoveTree o, Guid g) => native.TryRestoreUnretired(o, g);
+    public int ObserveRollbackPrefix(FolderMoveState s) => native.ObserveRollbackPrefix(s);
+    public RollbackStageIdentity ReserveRollbackStage(MoveTree o) => native.ReserveRollbackStage(o);
+    public MoveTree? InspectCompleteRollbackStage(MoveTree o, RollbackStageIdentity a) => native.InspectCompleteRollbackStage(o, a);
+    public MoveTree ReconstructRollbackStage(FolderMoveState s, RollbackStageIdentity a)
+    {
+        CreatedPath = Path.Combine(sourceParent, a.Name);
+        if (leaveUnknownData) File.WriteAllText(Path.Combine(CreatedPath, "unproved.txt"), "Do not erase");
+        throw new IOException(Stop);
+    }
+    public void PublishVerifiedRollback(FolderMoveState s) => native.PublishVerifiedRollback(s);
+    public void VerifyOriginalAfterRollback(FolderMoveState s) => native.VerifyOriginalAfterRollback(s);
+}
+
+sealed class RollbackBoundary : IVerifiedMoveRollbackBoundary, IDisposable
+{
+    public bool FailReconstruct, FailAfterPublish, BlockPublish;
+    private readonly MoveTree _original;
+    private readonly string _workspace, _quarantine, _vault, _restored;
+    public bool OriginalPublished => File.Exists(Path.Combine(_restored, "restored-proof"));
+    public bool RetainedQuarantine => File.Exists(Path.Combine(_quarantine, "retained")) &&
+        File.ReadAllText(Path.Combine(_quarantine, "retained")) == "remaining original";
+    public bool RetainedVault => File.Exists(Path.Combine(_vault, "retained")) &&
+        File.ReadAllText(Path.Combine(_vault, "retained")) == "vault evidence";
+    public int PhysicalStageCount => Directory.EnumerateDirectories(_workspace, "WinVal-RB-*").Count();
     public int PublishCount, OriginalVerifications;
     private ulong _next = 1000;
     private MoveTree? _ready;
+    public RollbackBoundary(MoveTree original)
+    {
+        _original = original;
+        _workspace = Directory.CreateTempSubdirectory("wv-rollback-evidence-").FullName;
+        _quarantine = Directory.CreateDirectory(Path.Combine(_workspace, "quarantine")).FullName;
+        _vault = Directory.CreateDirectory(Path.Combine(_workspace, "vault")).FullName;
+        _restored = Path.Combine(_workspace, "original");
+        File.WriteAllText(Path.Combine(_quarantine, "retained"), "remaining original");
+        File.WriteAllText(Path.Combine(_vault, "retained"), "vault evidence");
+    }
     public bool TryRestoreUnretired(MoveTree tree, Guid operation) => false;
     public int ObserveRollbackPrefix(FolderMoveState state) => 1;
-    public RollbackStageIdentity ReserveRollbackStage(MoveTree tree) =>
-        new("WinVal-RB-" + Guid.NewGuid().ToString("N"), original.VolumeSerial, _next++);
-    public MoveTree? InspectCompleteRollbackStage(MoveTree tree, RollbackStageIdentity stage) => _ready;
+    public RollbackStageIdentity ReserveRollbackStage(MoveTree tree)
+    {
+        string name = "WinVal-RB-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(Path.Combine(_workspace, name));
+        return new(name, _original.VolumeSerial, _next++);
+    }
+    public MoveTree? InspectCompleteRollbackStage(MoveTree tree, RollbackStageIdentity stage) =>
+        File.Exists(Path.Combine(_workspace, stage.Name, "restored-proof")) ? _ready : null;
     public MoveTree ReconstructRollbackStage(FolderMoveState state, RollbackStageIdentity stage)
     {
-        if (FailReconstruct) throw new IOException("Synthetic unavailable retired file.");
-        return _ready = new MoveTree(original.VolumeSerial, stage.FolderId,
-            original.Entries.Select(f => f with { FileId = f.FileId + 100 }).ToArray());
+        string path = Path.Combine(_workspace, stage.Name);
+        if (FailReconstruct)
+        {
+            File.WriteAllText(Path.Combine(path, "incomplete"), "partial proof");
+            throw new IOException("Synthetic unavailable retired file.");
+        }
+        File.WriteAllText(Path.Combine(path, "restored-proof"), "reconstructed contents");
+        return _ready = new MoveTree(_original.VolumeSerial, stage.FolderId,
+            _original.Entries.Select(f => f with { FileId = f.FileId + 100 }).ToArray());
     }
     public void PublishVerifiedRollback(FolderMoveState state)
     {
         if (BlockPublish) throw new IOException("Synthetic occupied original.");
         if (!OriginalPublished)
         {
-            OriginalPublished = true;
+            string name = state.Rollback!.Stages[^1].Name;
+            Directory.Move(Path.Combine(_workspace, name), _restored);
             PublishCount++;
         }
         if (FailAfterPublish)
@@ -598,10 +759,13 @@ sealed class RollbackBoundary(MoveTree original) : IVerifiedMoveRollbackBoundary
     }
     public void VerifyOriginalAfterRollback(FolderMoveState state)
     {
-        if (!OriginalPublished || _ready is null) throw new IOException("No synthetic verified original.");
-        VerifiedFlatFolderMove.VerifyRestoredTree(original, _ready);
+        if (!OriginalPublished || _ready is null ||
+            File.ReadAllText(Path.Combine(_restored, "restored-proof")) != "reconstructed contents")
+            throw new IOException("No synthetic verified original.");
+        VerifiedFlatFolderMove.VerifyRestoredTree(_original, _ready);
         OriginalVerifications++;
     }
+    public void Dispose() => Directory.Delete(_workspace, recursive: true);
 }
 
 sealed class FailTerminalJournal(IFlatMoveJournal durable) : IFlatMoveJournal

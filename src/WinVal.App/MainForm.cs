@@ -187,7 +187,7 @@ public sealed class MainForm : Form
         {
             Cursor = Cursors.WaitCursor;
             using var lease = new MountedRootLease(ObserveVault);
-            var outcome = RunMove(lease, pick.SelectedPath, operation, existing: false);
+            var outcome = RunMove(lease, pick.SelectedPath, operation, existing: false, out var retainedPaths);
             if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered)
             {
                 _msg.Text = "";
@@ -195,7 +195,8 @@ public sealed class MainForm : Form
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
-                ReportRollback(pick.SelectedPath, outcome == FolderMoveOutcome.RolledBackClean);
+                ReportRollback(pick.SelectedPath, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths);
+            else if (outcome == FolderMoveOutcome.SourceChangedAfterCopy) ReportChangedSource(lease.Root, operation);
             else ReportMoveReview(pick.SelectedPath, operation, "The move could not be verified as finished.");
         }
         catch (Exception ex) when (IsMoveRefusal(ex))
@@ -226,9 +227,10 @@ public sealed class MainForm : Form
                 try
                 {
                     source = EncryptedFlatMoveJournal.ReadRecoverySource(lease, directory, operation);
-                    var outcome = RunMove(lease, source, operation, existing: true);
+                    var outcome = RunMove(lease, source, operation, existing: true, out var retainedPaths);
                     if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
-                        ReportRollback(source, outcome == FolderMoveOutcome.RolledBackClean);
+                        ReportRollback(source, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths);
+                    else if (outcome == FolderMoveOutcome.SourceChangedAfterCopy) ReportChangedSource(lease.Root, operation);
                     else if (outcome == FolderMoveOutcome.ReviewRequired)
                         ReportMoveReview(source, operation, "The interrupted move was not verified as finished.");
                 }
@@ -248,8 +250,11 @@ public sealed class MainForm : Form
         finally { Cursor = Cursors.Default; }
     }
 
-    private static FolderMoveOutcome RunMove(MountedRootLease lease, string source, Guid operation, bool existing)
+    private static FolderMoveOutcome RunMove(MountedRootLease lease, string source, Guid operation, bool existing,
+        out IReadOnlyList<string> retainedPaths)
     {
+        var paths = new List<string>();
+        retainedPaths = paths;
         // Refusals known before the copy intent do not create a journal directory.
         EncryptedFlatMoveJournal? owned = null;
         using var boundary = new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging(), operation);
@@ -259,17 +264,28 @@ public sealed class MainForm : Form
         return MoveRunOrchestrator.Run(boundary, boundary, journal, operation, existing,
             () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
             () => CleanRefusedMove(boundary, journal, operation),
-            () => boundary.CompleteVerifiedRollback(journal));
+            () => boundary.CompleteVerifiedRollback(journal, paths.Add), journal.ArchiveChangedCopyIntent);
     }
 
-    private void ReportRollback(string source, bool vaultCopyRemoved)
+    private void ReportRollback(string source, bool vaultCopyRemoved, IReadOnlyList<string> retainedPaths)
     {
         _msg.Text = "Original restored.";
         string message = vaultCopyRemoved
             ? "The original folder was restored unchanged. Nothing was left in the vault."
             : "The full original folder was restored and verified: " + source + Environment.NewLine +
-                "WinVal kept the vault copy and any remaining recovery or earlier work folders.";
+                (retainedPaths.Count == 0 ? "There are no remaining work folders from this rollback." :
+                    "Copies or work folders retained for review:" + Environment.NewLine +
+                    string.Join(Environment.NewLine, retainedPaths.Distinct(StringComparer.OrdinalIgnoreCase)));
         MessageBox.Show(this, message, "Original verified", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private void ReportChangedSource(string vaultRoot, Guid operation)
+    {
+        _msg.Text = "Folder changed.";
+        string archive = EncryptedFlatMoveJournal.RetainedArchivePath(vaultRoot, operation);
+        MessageBox.Show(this, "This folder changed after the copy started. Add it again." + Environment.NewLine +
+            "The earlier receipt and any partial data were kept in this encrypted folder:" + Environment.NewLine + archive,
+            "Folder changed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private static void CleanRefusedMove(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)
@@ -302,9 +318,7 @@ public sealed class MainForm : Form
             ? new VaultObservation(VaultStatus.Unlocked, Vault.Letter[0])
             : new VaultObservation(VaultStatus.Locked);
 
-    private static bool IsMoveRefusal(Exception ex) =>
-        ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException
-            or System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException;
+    private static bool IsMoveRefusal(Exception ex) => CopyGateException.IsExpected(ex);
 
     private string Prompt(string label, string initial)
     {

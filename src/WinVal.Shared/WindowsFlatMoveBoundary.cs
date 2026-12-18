@@ -35,6 +35,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
             name.Equals("events.jsonl", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith(".prifol-copy-", StringComparison.OrdinalIgnoreCase) ||
             name.StartsWith("WinVal-RB-", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("WinVal-Retained-Move-", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(sourceRoot, mount.Root, StringComparison.OrdinalIgnoreCase))
             throw new IOException("Choose a regular folder on a different local volume than the vault.");
         _final = Path.Combine(mount.Root, name);
@@ -392,18 +393,24 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
     public void VerifyOriginalAfterRollback(FolderMoveState state) => WithRestoredOriginal(state, () => { });
 
     public void WithRestoredOriginal(FolderMoveState state, Action afterVerification) =>
-        HoldAndVerifyRestoredOriginal(state, _ => afterVerification());
+        HoldAndVerifyRestoredOriginal(state, (_, _) => afterVerification());
 
-    private void HoldAndVerifyRestoredOriginal(FolderMoveState state, Action<Action> action)
+    private void HoldAndVerifyRestoredOriginal(FolderMoveState state, Action<Action, Action> action)
     {
         CheckParent();
         _mount.Recheck();
         using var restored = Acquire(_source, exclusiveSource: true, folderDelete: false);
-        void Recheck()
+        const int fullFileInterval = 32;
+        int sinceFull = 0;
+        void CheckBound()
         {
             CheckParent();
             _mount.Recheck();
             RequireSourceNative(restored);
+        }
+        void Recheck()
+        {
+            CheckBound();
             var actual = Prove(restored);
             if (state.Rollback?.Ready is MoveTree reconstructed)
             {
@@ -411,24 +418,48 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
                 VerifiedFlatFolderMove.VerifyRestoredTree(state.Original, actual);
             }
             else VerifyExactTree(state.Original, actual);
+            sinceFull = 0;
+        }
+        void BeforeFileRemoval()
+        {
+            CheckBound();
+            if (++sinceFull >= fullFileInterval) Recheck();
         }
         Recheck();
-        action(Recheck);
+        action(Recheck, BeforeFileRemoval);
     }
 
-    public bool CompleteVerifiedRollback(EncryptedFlatMoveJournal journal)
+    public bool CompleteVerifiedRollback(EncryptedFlatMoveJournal journal, Action<string>? reportRetained = null)
     {
         var state = journal.Read();
         if (state?.Phase != FolderMovePhase.RolledBack)
             throw new IOException("The rollback was not durably verified.");
         bool noVaultCopy = false;
-        HoldAndVerifyRestoredOriginal(state, recheck =>
+        HoldAndVerifyRestoredOriginal(state, (recheck, beforeFileRemoval) =>
         {
             if (state.Rollback is null && state.ConfirmedRetired == 0)
             {
                 journal.PruneEmptyTerminalStage();
-                RemoveVerifiedVaultDuplicate(state, journal, recheck);
+                RemoveVerifiedVaultDuplicate(state, journal, recheck, beforeFileRemoval);
                 noVaultCopy = true;
+            }
+            else
+            {
+                foreach (var prior in state.Rollback?.Stages.SkipLast(1) ?? Enumerable.Empty<RollbackStageIdentity>())
+                {
+                    string path = RollbackStagePath(prior.Name);
+                    try
+                    {
+                        if (Exists(path)) PruneProvedOlderStage(prior, state.Original, recheck, beforeFileRemoval);
+                    }
+                    catch (Exception ex) when (CopyGateException.IsExpected(ex))
+                    {
+                        reportRetained?.Invoke(path); // No ownership or full subset proof: never guessed.
+                    }
+                }
+                if (Exists(_final)) reportRetained?.Invoke(_final);
+                string quarantine = Quarantine(state.Operation);
+                if (Exists(quarantine)) reportRetained?.Invoke(quarantine);
             }
             recheck();
             journal.ClearResolved();
@@ -436,7 +467,8 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         return noVaultCopy;
     }
 
-    private void RemoveVerifiedVaultDuplicate(FolderMoveState state, IFlatMoveJournal journal, Action recheckRestoredOriginal)
+    private void RemoveVerifiedVaultDuplicate(FolderMoveState state, IFlatMoveJournal journal,
+        Action recheckRestoredOriginal, Action beforeFileRemoval)
     {
         var destination = state.Destination ?? throw new IOException("No exact redundant vault copy was recorded.");
         var cleanup = state.VaultCleanup ?? new VaultRollbackCleanup(0, false, false, false);
@@ -463,13 +495,12 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         journal.Flush(state = state with { VaultCleanup = cleanup });
         for (int i = next; i < destination.Entries.Length; i++)
         {
-            recheckRestoredOriginal();
             VerifyDestinationNative(held);
             if (MatchSuffix(destination, Prove(held)) != i)
                 throw new IOException("The exact vault duplicate no longer matches its cleanup receipt.");
             cleanup = cleanup with { Pending = true };
             journal.Flush(state = state with { VaultCleanup = cleanup });
-            recheckRestoredOriginal();
+            if (destination.Entries[i].Directory) recheckRestoredOriginal(); else beforeFileRemoval();
             RemoveHeldEntry(held, destination.Entries[i]);
             if (MatchSuffix(destination, Prove(held)) != i + 1)
                 throw new IOException("A vault duplicate entry was not confirmed absent.");
@@ -488,6 +519,37 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         if (Exists(_final)) throw new IOException("The exact vault duplicate was not confirmed absent.");
         recheckRestoredOriginal();
         journal.Flush(state with { VaultCleanup = cleanup with { Complete = true } });
+    }
+
+    private void PruneProvedOlderStage(RollbackStageIdentity stage, MoveTree original,
+        Action recheckRestoredOriginal, Action beforeFileRemoval)
+    {
+        CheckParent();
+        string path = RollbackStagePath(stage.Name);
+        using var held = Acquire(path, exclusiveSource: true, folderDelete: true);
+        RequireBoundStage(held.Directory, stage);
+        var content = Prove(held);
+        var expected = original.Entries.ToDictionary(e => e.Name, StringComparer.Ordinal);
+        foreach (var item in content.Entries)
+        {
+            if (!expected.TryGetValue(item.Name, out var source) || item.Directory != source.Directory ||
+                item.Size != source.Size || item.ModifiedUtcTicks != source.ModifiedUtcTicks || item.Sha256 != source.Sha256)
+                throw new IOException("An earlier rollback work folder is not a fully proved subset of the restored original.");
+        }
+        // An interrupted pruning pass can safely start again with the remaining exact subset.
+        foreach (var item in content.Entries)
+        {
+            RequireBoundStage(held.Directory, stage);
+            if (item.Directory) recheckRestoredOriginal(); else beforeFileRemoval();
+            RemoveHeldEntry(held, item);
+        }
+        recheckRestoredOriginal();
+        RequireBoundStage(held.Directory, stage);
+        if (Prove(held).Entries.Length != 0) throw new IOException("The owned work folder was not empty.");
+        recheckRestoredOriginal();
+        SetDisposition(held.Directory);
+        held.Dispose();
+        if (Exists(path)) throw new IOException("The owned work folder was not confirmed absent.");
     }
 
     private string RollbackStagePath(string name)
@@ -739,13 +801,27 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         _mount.Recheck();
         if (Exists(_final) || Exists(Quarantine(operation)))
             throw new IOException("A vault copy or recovery folder exists. The partial stage was kept for review.");
+        if (!Exists(_source))
+        {
+            CheckParent();
+            _mount.Recheck();
+            if (!Exists(_source) && !Exists(_final) && !Exists(Quarantine(operation)))
+                throw new SourceChangedAfterCopyException();
+            throw new IOException("The original location could not be verified.");
+        }
+
+        // Opening/proving can still fail on sharing, ACLs or an unsafe entry. Those are
+        // not a positive finding of change; retain the active receipt and stage.
         using var source = Acquire(_source, exclusiveSource: true, folderDelete: false);
         RequireSourceNative(source);
-        VerifyExactTree(original, Prove(source));
+        var observed = Prove(source);
         CheckParent();
         _mount.Recheck();
         if (Exists(_final) || Exists(Quarantine(operation)))
             throw new IOException("A vault copy or recovery folder exists. The partial stage was kept for review.");
+        if (original.VolumeSerial != observed.VolumeSerial || original.FolderId != observed.FolderId ||
+            !original.Entries.SequenceEqual(observed.Entries))
+            throw new SourceChangedAfterCopyException();
         cleanup();
     }
 

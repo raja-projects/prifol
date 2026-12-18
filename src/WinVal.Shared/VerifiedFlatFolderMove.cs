@@ -28,7 +28,7 @@ public interface IFlatMoveBoundary : IDisposable
     void RetireEmptyHeldDirectory(MoveTree original);
 }
 
-public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired, RolledBack, RolledBackClean }
+public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired, RolledBack, RolledBackClean, SourceChangedAfterCopy }
 
 public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMoveJournal journal)
 {

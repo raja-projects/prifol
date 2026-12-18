@@ -139,12 +139,36 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     public void ClearInterruptedStaging(WindowsFlatMoveBoundary boundary)
     {
         CheckBoundDirectory();
-        if (!EntryExists(StagePath)) return;
         var state = Read();
         if (state?.Phase != FolderMovePhase.CopyIntent || state.Destination is not null ||
             state.PendingEntry || state.ConfirmedRetired != 0)
             throw new IOException("No exact uncommitted move proves this staging path. WinVal kept it for review.");
         boundary.WithExactUnpublishedSource(state.Original, _operation, () => ClearStaging());
+    }
+
+    public static string RetainedArchivePath(string vaultRoot, Guid operation) =>
+        Path.Combine(vaultRoot, "WinVal-Retained-Move-" + operation.ToString("N"));
+
+    // A positively changed source cannot safely resume. Preserve the exact active record
+    // and its owned stage bytes by one no-overwrite rename into the visible encrypted root.
+    // It is no longer an active operation and is included by the mirrored uninstall export.
+    public void ArchiveChangedCopyIntent()
+    {
+        CheckBoundDirectory();
+        var state = Read();
+        if (state?.Phase != FolderMovePhase.CopyIntent || state.Destination is not null ||
+            state.PendingEntry || state.ConfirmedRetired != 0)
+            throw new IOException("The active record was not an exact uncommitted copy intent; it was retained.");
+        string target = RetainedArchivePath(_mount.Root, _operation);
+        var expected = FileInformation(_directory);
+        _singleWriter.Dispose();
+        CheckBoundDirectory();
+        RenameHeldDirectory(_directory, target);
+        _directory.Dispose();
+        using var archive = OpenBound(_mount, target, directory: true, access: 0x80, share: 3);
+        var actual = FileInformation(archive);
+        if (actual.Volume != expected.Volume || actual.IndexHigh != expected.IndexHigh || actual.IndexLow != expected.IndexLow)
+            throw new IOException("The encrypted archive identity could not be reverified.");
     }
 
     private void ClearStaging(bool onlyEmptyPayload = false)
