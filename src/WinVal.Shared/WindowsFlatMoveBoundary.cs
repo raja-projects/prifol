@@ -391,6 +391,24 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
             throw new IOException("The opened destination volume is not bound to the verified provider.");
     }
 
+    // A partial stage may be the only surviving copy after an unrelated source change.
+    // Keep the exact original pinned, including its files, until narrow stage cleanup ends.
+    public void WithExactUnpublishedSource(MoveTree original, Guid operation, Action cleanup)
+    {
+        CheckParent();
+        _mount.Recheck();
+        if (Exists(_final) || Exists(Quarantine(operation)))
+            throw new IOException("A vault copy or recovery folder exists. The partial stage was kept for review.");
+        using var source = Acquire(_source, exclusiveSource: true, folderDelete: false);
+        RequireSourceNative(source);
+        VerifyExactTree(original, Prove(source));
+        CheckParent();
+        _mount.Recheck();
+        if (Exists(_final) || Exists(Quarantine(operation)))
+            throw new IOException("A vault copy or recovery folder exists. The partial stage was kept for review.");
+        cleanup();
+    }
+
     public bool HasPublishedOrQuarantinedCopy(Guid operation)
     {
         CheckParent();

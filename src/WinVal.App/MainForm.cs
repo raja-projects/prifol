@@ -251,7 +251,7 @@ public sealed class MainForm : Form
         using var journal = new EncryptedFlatMoveJournal(lease, source, operation, existing);
         owned = journal;
         if (existing && journal.Read()?.Phase == FolderMovePhase.CopyIntent)
-            journal.ClearStaging();
+            journal.ClearInterruptedStaging(boundary);
         try
         {
             var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
@@ -298,7 +298,7 @@ public sealed class MainForm : Form
     {
         var state = journal.Read();
         if (state?.Phase == FolderMovePhase.CopyIntent)
-            journal.ClearStaging();
+            journal.ClearInterruptedStaging(boundary);
         if ((state is null || state.Phase == FolderMovePhase.CopyIntent) && !boundary.HasPublishedOrQuarantinedCopy(operation))
             journal.ClearResolved();
     }
@@ -313,7 +313,9 @@ public sealed class MainForm : Form
         MessageBox.Show(this, reason + Environment.NewLine + Environment.NewLine +
             "Check these locations before trying again:" + Environment.NewLine +
             "Original: " + source + Environment.NewLine + "Vault copy: " + destination + Environment.NewLine +
-            "Recovery folder, if created: " + recovery,
+            "Recovery folder, if created: " + recovery + Environment.NewLine +
+            "Partial staging folder, if retained: " +
+            Path.Combine(Vault.Letter + Path.DirectorySeparatorChar, "WinVal-Move-Journal", operation.ToString("N"), "copy-stage"),
             "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 

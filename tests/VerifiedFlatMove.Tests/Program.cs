@@ -81,6 +81,16 @@ static void CheckRecovery()
     Assert(first.Published && first.Original && first.Retired == 0,
         "Unproved destination on reopen must preserve both copies.");
 
+    journal = new InMemoryJournal { State = new(1, op, FolderMovePhase.CopyIntent, original, null, 0, false) };
+    var changed = original with { Entries = [original.Entries[0] with { Sha256 = new string('B', 64) }] };
+    first = new RecoveryBoundary(changed, destination);
+    Assert(new VerifiedFlatFolderMove(first, journal).Execute(op, true) == FolderMoveOutcome.ReviewRequired &&
+        first.Original && !first.Published && first.Retired == 0,
+        "Changed contents must not be copied or retired on reopen.");
+    first = new RecoveryBoundary(original, destination) { Original = false };
+    Refuse(() => new VerifiedFlatFolderMove(first, journal).Execute(op, true));
+    Assert(!first.Published && first.Retired == 0, "Missing original must not produce a synthetic completion.");
+
     // The exact output must be checked AGAIN on reopen before source retirement.
     journal = new InMemoryJournal { State = new(1, op, FolderMovePhase.CopyProved, original, destination, 0, false) };
     first = new RecoveryBoundary(original, destination) { Published = true, LostProof = true };
@@ -260,7 +270,36 @@ static int NativeFixtures()
         {
             using var journal = new EncryptedFlatMoveJournal(lease, actual, operation, existing: true);
             using var boundary = new WindowsFlatMoveBoundary(lease, actual, journal.BeginStaging, operation);
-            journal.ClearStaging();
+            string stagedFile = Path.Combine(drive, "WinVal-Move-Journal", operation.ToString("N"), "copy-stage",
+                "data", "first", "middle", "தமிழ்", "same.txt");
+            void MustPreservePartial(string label)
+            {
+                try
+                {
+                    journal.ClearInterruptedStaging(boundary);
+                    throw new Exception(label + " unexpectedly allowed cleanup.");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                {
+                    if (File.ReadAllText(stagedFile) != "partial")
+                        throw new Exception(label + " did not retain the partial bytes.", ex);
+                }
+            }
+            string altered = Path.Combine(p1, "same.txt");
+            var oldTime = File.GetLastWriteTimeUtc(altered);
+            File.WriteAllText(altered, "changed");
+            MustPreservePartial("Changed original");
+            if (File.ReadAllText(altered) != "changed") throw new Exception("Cleanup touched the changed original.");
+            File.WriteAllText(altered, "one");
+            File.SetLastWriteTimeUtc(altered, oldTime);
+            string movedAside = actual + "-missing";
+            Directory.Move(actual, movedAside);
+            try { MustPreservePartial("Missing original"); }
+            finally { Directory.Move(movedAside, actual); }
+            Directory.CreateDirectory(published);
+            try { MustPreservePartial("Already published destination"); }
+            finally { Directory.Delete(published); } // An empty, test-only collision.
+            journal.ClearInterruptedStaging(boundary);
             if (!VaultManifest.Verify(actual, expected) ||
                 File.ReadAllText(Path.Combine(unrelatedStage, "keep.txt")) != "Unrelated native dummy stage")
                 throw new Exception("Cleanup touched the source or an unrelated stage.");

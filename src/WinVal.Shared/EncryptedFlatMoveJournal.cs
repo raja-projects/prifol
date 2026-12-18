@@ -135,7 +135,18 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         return StagePath;
     }
 
-    public void ClearStaging()
+    public void ClearInterruptedStaging(WindowsFlatMoveBoundary boundary)
+    {
+        CheckBoundDirectory();
+        if (!EntryExists(StagePath)) return;
+        var state = Read();
+        if (state?.Phase != FolderMovePhase.CopyIntent || state.Destination is not null ||
+            state.PendingEntry || state.ConfirmedRetired != 0)
+            throw new IOException("No exact uncommitted move proves this staging path. WinVal kept it for review.");
+        boundary.WithExactUnpublishedSource(state.Original, _operation, () => ClearStaging());
+    }
+
+    private void ClearStaging(bool onlyEmptyPayload = false)
     {
         CheckBoundDirectory();
         if (!EntryExists(StagePath)) return;
@@ -148,6 +159,8 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         if (contents.Contains("data"))
         {
             using var data = HoldForRemoval(dataPath, directory: true);
+            if (onlyEmptyPayload && Directory.EnumerateFileSystemEntries(dataPath).Any())
+                throw new IOException("The resolved move still has staged data. WinVal kept it for review.");
             var known = state.Original.Entries.ToDictionary(f => f.Name, StringComparer.Ordinal);
             var held = new Dictionary<string, (MoveFileIdentity Proof, SafeFileHandle Handle)>(StringComparer.Ordinal);
             try
@@ -187,7 +200,7 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     public void ClearResolved()
     {
         CheckBoundDirectory();
-        ClearStaging();
+        ClearStaging(onlyEmptyPayload: true);
         if (Directory.GetFileSystemEntries(_operationDirectory).Any(p => !IsResolvedShellEntry(Path.GetFileName(p))))
             throw new IOException("Unexpected move journal contents; WinVal left them in place.");
 
