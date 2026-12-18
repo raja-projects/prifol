@@ -14,6 +14,8 @@ public interface IFlatCopyChecks
 
 public sealed class LocalVerifiedCopy(IVerifiedVaultLease lease, IFlatCopyChecks checks)
 {
+    // The older copy-only probe keeps its narrow legacy contract. Add Folder uses the recursive move boundary.
+    private const int LegacyProbeLimit = 64;
     public int CopyRetainingSource(string source)
     {
         string target = Preflight(source);
@@ -64,8 +66,8 @@ public sealed class LocalVerifiedCopy(IVerifiedVaultLease lease, IFlatCopyChecks
             if (!d.Exists || (d.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Linked or unavailable folders are not supported.");
         checks.CheckOrdinaryFolder(path);
-        var files = Directory.EnumerateFileSystemEntries(path).Take(VerifiedFlatFolderMove.MaxEntries + 1).ToArray();
-        if (files.Length < 1 || files.Length > VerifiedFlatFolderMove.MaxEntries)
+        var files = Directory.EnumerateFileSystemEntries(path).Take(LegacyProbeLimit + 1).ToArray();
+        if (files.Length < 1 || files.Length > LegacyProbeLimit)
             throw new IOException("Choose a flat folder with 1 to 64 ordinary files.");
         long bytes = 0;
         foreach (var f in files)
