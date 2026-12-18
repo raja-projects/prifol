@@ -7,7 +7,6 @@ Console.Title = "WinVal Setup";
 if (args.Contains("--uninstall")) { Uninstall(); return 0; }
 
 Console.WriteLine("WinVal - installing");
-Sc("stop " + WinValPaths.ServiceName);
 foreach (var p in Process.GetProcessesByName("WinVal")) { try { p.Kill(); } catch { } }
 Thread.Sleep(1500);
 WinValPaths.Ensure();
@@ -18,14 +17,13 @@ if (!File.Exists(listFile)) File.WriteAllLines(listFile, new[] { WinValPaths.Sto
 var stamp = Path.Combine(WinValPaths.Root, "installed.dat");
 if (!File.Exists(stamp)) File.WriteAllText(stamp, DateTime.UtcNow.ToString("o"));
 
-Console.WriteLine("[1/8] Exclusions");
+Console.WriteLine("[1/7] Exclusions");
 Exclude(WinValPaths.Root);
 Exclude(WinValPaths.Backup);
 Exclude(WinValPaths.AppExe);
 Exclude(WinValPaths.CliExe);
-Exclude(WinValPaths.ServiceExe);
 
-Console.WriteLine("[2/8] Encryption engine");
+Console.WriteLine("[2/7] Encryption engine");
 FastStartupOff();
 InstallVeraCrypt();
 Exclude(WinValPaths.VeraCryptDir);
@@ -33,28 +31,22 @@ Exclude(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe"));
 Exclude(Path.Combine(WinValPaths.VeraCryptDir, "veracrypt.sys"));
 ExcludeProcess("VeraCrypt.exe");
 
-Console.WriteLine("[3/8] Unpacking");
+Console.WriteLine("[3/7] Unpacking");
 var payload = Path.Combine(AppContext.BaseDirectory, "payload");
 Copy(Path.Combine(payload, "WinVal.exe"), WinValPaths.AppExe);
 Copy(Path.Combine(payload, "wv.exe"), WinValPaths.CliExe);
-Copy(Path.Combine(payload, "WinValSvc.exe"), WinValPaths.ServiceExe);
 
-Console.WriteLine("[4/8] Repair copies");
+Console.WriteLine("[4/7] Repair copies");
 Directory.CreateDirectory(WinValPaths.Backup);
-foreach (var name in new[] { "WinVal.exe", "wv.exe", "WinValSvc.exe" })
+foreach (var name in new[] { "WinVal.exe", "wv.exe" })
     Copy(Path.Combine(WinValPaths.Root, name), Path.Combine(WinValPaths.Backup, name));
 new DirectoryInfo(WinValPaths.Backup).Attributes |= FileAttributes.Hidden | FileAttributes.System;
 
-Console.WriteLine("[5/8] Service");
-Sc("create " + WinValPaths.ServiceName + " binPath= \"" + WinValPaths.ServiceExe + "\" start= auto DisplayName= \"" + WinValPaths.ServiceDisplay + "\"");
-Sc("description " + WinValPaths.ServiceName + " \"Keeps your private folders locked and available.\"");
-Sc("start " + WinValPaths.ServiceName);
-
-Console.WriteLine("[6/8] Autostart");
+Console.WriteLine("[5/7] Autostart");
 using (var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
     run.SetValue(WinValPaths.RunValue, "\"" + WinValPaths.AppExe + "\"");
 
-Console.WriteLine("[7/8] Apps list");
+Console.WriteLine("[6/7] Apps list");
 using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinVal"))
 {
     u.SetValue("DisplayName", "WinVal");
@@ -67,7 +59,7 @@ using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\Cu
     u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
 }
 
-Console.WriteLine("[8/8] Command shortcut");
+Console.WriteLine("[7/7] Command shortcut");
 var shimDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
 File.WriteAllText(Path.Combine(shimDir, "wv.cmd"), "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n");
 
@@ -156,8 +148,6 @@ static void ExcludeProcess(string name)
         "-NoProfile -ExecutionPolicy Bypass -Command \"Add-MpPreference -ExclusionProcess '" + name + "' -ErrorAction SilentlyContinue\"", 20000);
 }
 
-static void Sc(string a) => Run("sc.exe", a, 30000);
-
 static void Copy(string from, string to)
 {
     if (!File.Exists(from)) { Console.WriteLine("  missing " + from); return; }
@@ -172,9 +162,8 @@ static void Copy(string from, string to)
 static void Uninstall()
 {
     Console.WriteLine("Removing WinVal...");
-    Sc("stop " + WinValPaths.ServiceName);
-    Thread.Sleep(1500);
-    Sc("delete " + WinValPaths.ServiceName);
+    foreach (var p in Process.GetProcessesByName("WinVal")) { try { p.Kill(); } catch { } }
+    Thread.Sleep(500);
 
     using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
         run?.DeleteValue(WinValPaths.RunValue, false);
