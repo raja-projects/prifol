@@ -97,6 +97,42 @@ if (args.Length == 0 || args is ["--portable"])
         Console.WriteLine("PASS portable publisher rejects an existing nonempty destination");
     }
 
+
+    foreach (string? defaultKeep in new string?[] { null, "", "keep", "N", "no", "?" })
+        if (UninstallTree.ExplicitlyDeleteContainer(defaultKeep))
+            throw new Exception("A missing or ambiguous response deleted the encrypted container.");
+    if (!UninstallTree.ExplicitlyDeleteContainer(" DELETE "))
+        throw new Exception("An explicitly typed DELETE was not recognized.");
+    string uninstallRoot = Directory.CreateTempSubdirectory("winval-uninstall-entry-").FullName;
+    try
+    {
+        string nativeSource = Directory.CreateDirectory(Path.Combine(uninstallRoot, "vault")).FullName;
+        Directory.CreateDirectory(Path.Combine(nativeSource, "empty", "child"));
+        string loose = Path.Combine(nativeSource, "loose.txt");
+        File.WriteAllText(loose, "loose data");
+        File.WriteAllText(Path.Combine(nativeSource, "container.dat"), "opaque synthetic bytes");
+        var actual = UninstallTree.Export(nativeSource, Path.Combine(uninstallRoot, "restored"),
+            (relative, _) => relative == "container.dat");
+        string restored = Path.Combine(uninstallRoot, "restored");
+        if (actual.Files.Length != 1 || actual.Bytes != 10 ||
+            !Directory.Exists(Path.Combine(restored, "empty", "child")) ||
+            File.ReadAllText(Path.Combine(restored, "loose.txt")) != "loose data" ||
+            File.Exists(Path.Combine(restored, "container.dat")) ||
+            !File.Exists(Path.Combine(nativeSource, "container.dat")))
+            throw new Exception("Loose data, empty folders, or the encrypted container were handled incorrectly.");
+        UninstallTree.VerifyExport(restored, actual);
+        File.WriteAllText(Path.Combine(restored, "loose.txt"), "fake bytes");
+        try
+        {
+            UninstallTree.VerifyExport(restored, actual);
+            throw new Exception("A changed export was accepted.");
+        }
+        catch (IOException) { }
+        if (File.ReadAllText(loose) != "loose data") throw new Exception("Original loose file changed.");
+        Console.WriteLine("PASS explicit container decision, loose files, empty folders, and changed export refusal.");
+    }
+    finally { Directory.Delete(uninstallRoot, recursive: true); }
+
     string treeRoot = Directory.CreateTempSubdirectory("winval-export-tree-").FullName;
     try
     {

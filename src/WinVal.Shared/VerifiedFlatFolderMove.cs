@@ -44,16 +44,31 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
             ValidateTree(original);
             state = new(1, operation, FolderMovePhase.CopyIntent, original, null, 0, false);
             journal.Flush(state);
-            var destination = boundary.CopyAndHoldDestination(original);
-            VerifyCopy(original, destination);
+        }
+        if (state.Version != 1 || state.Operation != operation || !Enum.IsDefined(state.Phase))
+            return FolderMoveOutcome.ReviewRequired;
+        if (state.Phase == FolderMovePhase.CopyIntent)
+        {
+            // A destination not yet proved by the journal is never adopted automatically.
+            // Retry a partial copy only if the original is still exact and there is no published copy.
+            if (state.Destination is not null || state.ConfirmedRetired != 0 || state.PendingEntry)
+                return FolderMoveOutcome.ReviewRequired;
+            if (resume)
+            {
+                var current = boundary.ReadExclusiveOrdinaryFlatSource();
+                if (current.VolumeSerial != state.Original.VolumeSerial || current.FolderId != state.Original.FolderId ||
+                    !current.Entries.SequenceEqual(state.Original.Entries) ||
+                    boundary.ReconcileSource(state.Original, operation) != new MoveWitness(TreeLocation.Original, 0))
+                    return FolderMoveOutcome.ReviewRequired;
+            }
+            var destination = boundary.CopyAndHoldDestination(state.Original);
+            VerifyCopy(state.Original, destination);
             state = state with { Phase = FolderMovePhase.CopyProved, Destination = destination };
             journal.Flush(state);
         }
         else
         {
-            if (state.Version != 1 || state.Operation != operation || !Enum.IsDefined(state.Phase) ||
-                state.Phase == FolderMovePhase.CopyIntent || state.Destination is null)
-                return FolderMoveOutcome.ReviewRequired;
+            if (state.Destination is null) return FolderMoveOutcome.ReviewRequired;
             VerifyCopy(state.Original, state.Destination);
         }
         if (state.ConfirmedRetired < 0 || state.ConfirmedRetired > state.Original.Entries.Length ||

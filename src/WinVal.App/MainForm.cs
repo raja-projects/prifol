@@ -94,7 +94,11 @@ public sealed class MainForm : Form
         _add.Enabled = true;
         Reload();
 
-        if (Vault.IsMounted) OpenDrive();
+        if (Vault.IsMounted)
+        {
+            RecoverMoves();
+            OpenDrive();
+        }
     }
 
     private void Reload()
@@ -183,33 +187,110 @@ public sealed class MainForm : Form
         {
             Cursor = Cursors.WaitCursor;
             using var lease = new MountedRootLease(ObserveVault);
-            using var boundary = new WindowsFlatMoveBoundary(lease, pick.SelectedPath);
-            using var journal = new EncryptedFlatMoveJournal(lease, pick.SelectedPath, operation, existing: false);
-            var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
+            var outcome = RunMove(lease, pick.SelectedPath, operation, existing: false);
             if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered)
             {
                 _msg.Text = "";
                 MessageBox.Show(this, "The folder was moved into the vault.", "WinVal",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-            else
-            {
-                _msg.Text = "The move needs review.";
-                MessageBox.Show(this,
-                    "The move stopped for review. It was not reported as finished. Check the original folder and the vault before trying again.",
-                    "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            else ReportMoveReview(pick.SelectedPath, operation, "The move could not be verified as finished.");
         }
         catch (Exception ex) when (IsMoveRefusal(ex))
         {
             string reason = ex is CopyGateException gate ? gate.Explain() : ex.Message;
-            _msg.Text = "Folder was not moved.";
-            MessageBox.Show(this, reason, "Folder was not moved", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ReportMoveReview(pick.SelectedPath, operation, reason);
         }
-        finally
+        finally { Cursor = Cursors.Default; }
+    }
+
+    private void RecoverMoves()
+    {
+        try
         {
-            Cursor = Cursors.Default;
+            Cursor = Cursors.WaitCursor;
+            using var lease = new MountedRootLease(ObserveVault);
+            foreach (string directory in EncryptedFlatMoveJournal.FindOperationDirectories(lease))
+            {
+                string name = Path.GetFileName(directory);
+                if (!Guid.TryParseExact(name, "N", out var operation) || operation == Guid.Empty)
+                {
+                    MessageBox.Show(this, "An unrecognized move journal entry was kept: " + directory,
+                        "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    continue;
+                }
+                string? source = null;
+                try
+                {
+                    source = EncryptedFlatMoveJournal.ReadRecoverySource(lease, directory, operation);
+                    if (RunMove(lease, source, operation, existing: true) == FolderMoveOutcome.ReviewRequired)
+                        ReportMoveReview(source, operation, "The interrupted move was not verified as finished.");
+                }
+                catch (Exception ex) when (IsMoveRefusal(ex) || ex is System.Text.Json.JsonException)
+                {
+                    if (source is not null) ReportMoveReview(source, operation, ex.Message);
+                    else MessageBox.Show(this, "WinVal could not read a complete move record. Nothing from it was removed: " + directory,
+                        "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
         }
+        catch (Exception ex) when (IsMoveRefusal(ex))
+        {
+            MessageBox.Show(this, "WinVal could not check interrupted moves: " + ex.Message, "Move needs review",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally { Cursor = Cursors.Default; }
+    }
+
+    private static FolderMoveOutcome RunMove(MountedRootLease lease, string source, Guid operation, bool existing)
+    {
+        // Refusals known before the copy intent do not create a journal directory.
+        EncryptedFlatMoveJournal? owned = null;
+        using var boundary = new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging());
+        if (!existing) _ = boundary.ReadExclusiveOrdinaryFlatSource();
+        using var journal = new EncryptedFlatMoveJournal(lease, source, operation, existing);
+        owned = journal;
+        if (existing && journal.Read()?.Phase == FolderMovePhase.CopyIntent)
+            journal.ClearStaging();
+        try
+        {
+            var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
+            if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered) journal.ClearResolved();
+            else CleanRefusedMove(boundary, journal, operation);
+            return outcome;
+        }
+        catch (Exception ex) when (IsMoveRefusal(ex))
+        {
+            try { CleanRefusedMove(boundary, journal, operation); }
+            catch (Exception cleanup) when (IsMoveRefusal(cleanup))
+            {
+                throw new IOException(ex.Message + " Move cleanup stopped safely: " + cleanup.Message, ex);
+            }
+            throw;
+        }
+    }
+
+    private static void CleanRefusedMove(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)
+    {
+        var state = journal.Read();
+        if (state?.Phase == FolderMovePhase.CopyIntent)
+            journal.ClearStaging();
+        if ((state is null || state.Phase == FolderMovePhase.CopyIntent) && !boundary.HasPublishedOrQuarantinedCopy(operation))
+            journal.ClearResolved();
+    }
+
+    private void ReportMoveReview(string source, Guid operation, string reason)
+    {
+        _msg.Text = "The move needs review.";
+        // These are possible paths, not claims that either copy still exists or was verified.
+        string destination = Path.Combine(Vault.Letter + Path.DirectorySeparatorChar, Path.GetFileName(Path.TrimEndingDirectorySeparator(source)));
+        string parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(source)) ?? source;
+        string recovery = Path.Combine(parent, "WinVal-Recovery-" + operation.ToString("N"));
+        MessageBox.Show(this, reason + Environment.NewLine + Environment.NewLine +
+            "Check these locations before trying again:" + Environment.NewLine +
+            "Original: " + source + Environment.NewLine + "Vault copy: " + destination + Environment.NewLine +
+            "Recovery folder, if created: " + recovery,
+            "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private static VaultObservation ObserveVault() =>

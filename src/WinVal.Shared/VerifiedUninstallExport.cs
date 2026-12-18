@@ -15,7 +15,7 @@ public sealed class IncompleteUninstallExportException(string stagingPath, Excep
     public string StagingPath { get; } = stagingPath;
 }
 
-/// <summary>Private review only: export one flat, ordinary folder. Never uninstall, overwrite, or remove anything.</summary>
+/// <summary>Exports one flat, ordinary folder. Never uninstall, overwrite, or remove anything.</summary>
 public static class VerifiedUninstallExport
 {
     // The caller must hold the WinVal operation lock and supply a user-controlled existing
@@ -49,7 +49,7 @@ public static class VerifiedUninstallExport
             throw new IOException("Source and export must be on separate volumes.");
         var entries = expected.OrderBy(x => x.RelativePath, StringComparer.Ordinal).ToArray();
         if (entries.Length == 0 || entries.Length > 4096)
-            throw new IOException("The review exporter requires a non-empty folder of at most 4096 ordinary files.");
+            throw new IOException("The exporter requires a non-empty folder of at most 4096 ordinary files.");
         var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in entries)
         {

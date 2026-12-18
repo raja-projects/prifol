@@ -164,67 +164,168 @@ static void Copy(string from, string to)
 static int Uninstall()
 {
     Console.WriteLine("Removing WinVal...");
-    if (!TryAuthorize(out string code))
+    using var appGate = new Mutex(false, @"Local\WinVal.Single");
+    bool acquired;
+    try { acquired = appGate.WaitOne(0); }
+    catch (AbandonedMutexException) { acquired = true; }
+    if (!acquired)
     {
-        Thread.Sleep(2500);
+        Console.WriteLine("Lock the vault and close WinVal before uninstalling. Nothing was removed.");
         return 1;
     }
 
-    foreach (var p in Process.GetProcessesByName("WinVal")) { try { p.Kill(); } catch { } }
-    Thread.Sleep(500);
-
-    string stamp = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-        "WinVal Export", "winval-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss"));
-    string exportedApp = Path.Combine(stamp, "WinVal");
+    string? stamp = null;
     try
     {
-        if (Directory.Exists(WinValPaths.Root))
+        if (!TryAuthorize(out string code)) return 1;
+        // A drive letter by itself does not identify this container; mount the configured file ourselves.
+        if (Vault.DriveLetterInUse)
+            throw new IOException("Lock the vault and free drive W: before uninstalling.");
+
+        string container = ResolveContainer();
+        if (container.Length > 0) UninstallTree.CheckContainerPath(container);
+        bool rootExists = Directory.Exists(WinValPaths.Root);
+        bool repairExists = Directory.Exists(WinValPaths.Backup);
+        if (!rootExists && !repairExists && container.Length == 0)
         {
-            if (VerifiedUninstallExport.LivesInsideInstallRoot(WinValPaths.Root, stamp))
-                throw new IOException("The export folder must be outside the WinVal folder. Nothing was removed.");
-            Directory.CreateDirectory(stamp);
-            if (Vault.Exists) ExportMountedFolders(stamp, code);
-            var receipt = VerifiedUninstallExport.ExportDirectory(WinValPaths.Root, exportedApp);
-            Console.WriteLine("Verified " + receipt.Files + " files at " + receipt.ExportPath);
-            ConfirmVaultPointer(exportedApp);
+            RemoveIntegration();
+            return 0;
         }
-        else Console.WriteLine("No WinVal folder to export.");
+
+        Console.WriteLine("Vault exports contain ordinary, unencrypted files. Choose an existing private local folder.");
+        Console.WriteLine("Do not choose a synced folder (OneDrive or similar), a shared folder, or a network drive.");
+        Console.Write("Export folder (leave blank to cancel): ");
+        var choice = Console.ReadLine()?.Trim();
+        if (string.IsNullOrWhiteSpace(choice))
+        {
+            Console.WriteLine("Uninstall cancelled. Nothing was removed.");
+            return 1;
+        }
+        string parent = Path.GetFullPath(Path.IsPathFullyQualified(choice)
+            ? choice : throw new IOException("Enter a full local folder path."));
+        UninstallTree.RequirePrivateLocalParent(parent);
+        if (Inside(WinValPaths.Root, parent) || Inside(WinValPaths.Backup, parent) || Inside(Vault.Letter + "\\", parent))
+            throw new IOException("Choose a folder outside WinVal, its repair folder, and the mounted vault.");
+        if (container.Length > 0 && (Inside(container, parent) ||
+            !string.Equals(Vault.FilePath, container, StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("The configured vault path could not be reverified.");
+
+        stamp = Path.Combine(parent, "WinVal Export " + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
+        UninstallTree.CreateNewDirectory(stamp);
+        string appExport = Path.Combine(stamp, "WinVal");
+        string repairExport = Path.Combine(stamp, "Repair");
+        string vaultExport = Path.Combine(stamp, "vault-files");
+        string vaultFiles = Path.Combine(vaultExport, "files");
+        UninstallTree.TreeProof? vaultProof = null;
+        if (container.Length > 0)
+        {
+            UninstallTree.CreateNewDirectory(vaultExport);
+            vaultProof = ExportMountedContents(vaultFiles, code);
+            VaultManifest.WriteAtomic(Path.Combine(vaultExport, "manifest.json"), vaultProof.Files);
+            Console.WriteLine($"Verified {vaultProof.Files.Length} vault files, {vaultProof.Bytes} bytes, including any empty folders.");
+        }
+
+        Func<string, FileAttributes, bool>? ExcludeContainer(string root) =>
+            container.Length == 0 || !Inside(root, container) ? null :
+            (relative, _) => string.Equals(Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar))),
+                container, StringComparison.OrdinalIgnoreCase);
+        var appProof = rootExists ? UninstallTree.Export(WinValPaths.Root, appExport, ExcludeContainer(WinValPaths.Root)) : null;
+        var repairProof = repairExists ? UninstallTree.Export(WinValPaths.Backup, repairExport, ExcludeContainer(WinValPaths.Backup)) : null;
+        UninstallTree.FileProof? containerProof = container.Length > 0 ? UninstallTree.ReadFile(container) : null;
+
+        bool deleteContainer = false;
+        if (containerProof is not null)
+        {
+            Console.WriteLine("Encrypted container: " + container);
+            Console.Write("Keep the container? [Keep] Type DELETE to explicitly decline keeping it: ");
+            deleteContainer = UninstallTree.ExplicitlyDeleteContainer(Console.ReadLine());
+        }
+
+        // Recheck the output after the prompt. Do not remove on a failed or changed export.
+        UninstallTree.RequirePrivateLocalParent(stamp);
+        if (vaultProof is not null)
+        {
+            UninstallTree.VerifyExport(vaultFiles, vaultProof);
+            if (!VaultManifest.Read(Path.Combine(vaultExport, "manifest.json")).SequenceEqual(vaultProof.Files))
+                throw new IOException("The exported vault manifest changed. Nothing was removed.");
+        }
+        if (appProof is not null)
+        {
+            UninstallTree.VerifySource(WinValPaths.Root, appProof, ExcludeContainer(WinValPaths.Root));
+            UninstallTree.VerifyExport(appExport, appProof);
+        }
+        if (repairProof is not null)
+        {
+            UninstallTree.VerifySource(WinValPaths.Backup, repairProof, ExcludeContainer(WinValPaths.Backup));
+            UninstallTree.VerifyExport(repairExport, repairProof);
+        }
+        if (Vault.DriveLetterInUse || containerProof is not null && ResolveContainer() != container)
+            throw new IOException("The vault or its drive changed. Nothing was removed.");
+
+        string containerToKeepOrDelete = container;
+        if (containerProof is not null &&
+            (Inside(WinValPaths.Root, container) || Inside(WinValPaths.Backup, container)))
+        {
+            string containingRoot = Inside(WinValPaths.Root, container) ? WinValPaths.Root : WinValPaths.Backup;
+            string kept = Path.Combine(Path.GetDirectoryName(containingRoot)!, "WinVal Preserved Vault " +
+                Guid.NewGuid().ToString("N") + Path.GetExtension(container));
+            containerToKeepOrDelete = UninstallTree.MoveKeptContainer(container, kept, containerProof);
+            Console.WriteLine("Encrypted container moved intact to: " + containerToKeepOrDelete);
+        }
+
+        if (appProof is not null) UninstallTree.RemoveVerifiedInstallation(WinValPaths.Root, appExport, appProof);
+        if (repairProof is not null) UninstallTree.RemoveVerifiedInstallation(WinValPaths.Backup, repairExport, repairProof);
+        RemoveIntegration();
+        if (containerProof is not null && deleteContainer)
+        {
+            // Last destructive step: earlier failures always leave the encrypted container intact.
+            UninstallTree.VerifyExport(vaultFiles, vaultProof!);
+            if (!VaultManifest.Read(Path.Combine(vaultExport, "manifest.json")).SequenceEqual(vaultProof!.Files))
+                throw new IOException("The exported vault manifest changed. The encrypted container was kept.");
+            UninstallTree.DeleteExactFile(containerToKeepOrDelete, containerProof);
+        }
+        else if (containerProof is not null)
+            Console.WriteLine("Encrypted container kept: " + containerToKeepOrDelete);
+
+        Console.WriteLine("Removed. VeraCrypt is left installed.");
+        Console.WriteLine("Verified export: " + stamp);
+        return 0;
     }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException
-        or System.ComponentModel.Win32Exception or InvalidOperationException)
+        or System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException)
     {
         Console.WriteLine(ExportFailure(ex));
-        Console.WriteLine("Uninstall stopped. %LOCALAPPDATA%\\WinVal was not deleted.");
-        Thread.Sleep(4000);
+        Console.WriteLine("Uninstall did not finish. WinVal did not remove any unverified file.");
+        if (stamp is not null) Console.WriteLine("Check any exported or partial files at: " + stamp);
         return 1;
     }
-
-    if (VaultFileInside(WinValPaths.Backup))
+    finally
     {
-        Console.WriteLine("The vault file is inside the WinVal repair folder. Nothing was removed, and that file was not deleted.");
-        Thread.Sleep(4000);
-        return 1;
+        appGate.ReleaseMutex();
+        Thread.Sleep(3000);
     }
+}
 
-    try
+static bool Inside(string root, string path) => VerifiedUninstallExport.LivesInsideInstallRoot(root, path);
+
+static string ResolveContainer()
+{
+    string pointer = Path.Combine(WinValPaths.Root, "vault.path");
+    if (!File.Exists(pointer))
     {
-        if (Directory.Exists(WinValPaths.Root)) Directory.Delete(WinValPaths.Root, true);
-        if (Directory.Exists(WinValPaths.Backup)) Directory.Delete(WinValPaths.Backup, true);
+        if (new FileInfo(pointer).LinkTarget is not null || Directory.Exists(pointer))
+            throw new IOException("The vault pointer is not an ordinary file.");
+        return "";
     }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-    {
-        Console.WriteLine("Export is verified at " + stamp + " but removal did not finish: " + ex.Message);
-        Thread.Sleep(4000);
-        return 1;
-    }
-
-    RemoveIntegration();
-
-    Console.WriteLine("Removed. VeraCrypt is left installed.");
-    if (Directory.Exists(stamp)) Console.WriteLine("Export: " + stamp);
-    Thread.Sleep(2500);
-    return 0;
+    _ = UninstallTree.ReadFile(pointer);
+    string raw = File.ReadAllText(pointer).Trim();
+    if (!Path.IsPathFullyQualified(raw))
+        throw new IOException("The configured vault path is not absolute.");
+    string full = Path.GetFullPath(raw);
+    if (!string.Equals(raw, full, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(pointer, full, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+        throw new IOException("The configured vault path is missing or could not be established.");
+    return full;
 }
 
 static bool TryAuthorize(out string code)
@@ -232,7 +333,7 @@ static bool TryAuthorize(out string code)
     code = "";
     string pointer = Path.Combine(WinValPaths.Root, "vault.path");
     bool store = Directory.Exists(WinValPaths.StoreDir) &&
-        Directory.EnumerateFileSystemEntries(WinValPaths.StoreDir, "*", SearchOption.AllDirectories).Any();
+        Directory.EnumerateFileSystemEntries(WinValPaths.StoreDir).Any();
     bool userData = Vault.Exists || store || File.Exists(pointer);
     if (!Code.IsSet)
     {
@@ -264,86 +365,30 @@ static string ReadSecret()
     return sb.ToString();
 }
 
-static void ExportMountedFolders(string stamp, string code)
+static UninstallTree.TreeProof ExportMountedContents(string destination, string code)
 {
-    bool opened = Vault.IsMounted;
+    if (Vault.DriveLetterInUse || !Vault.Mount(code))
+        throw new IOException("Could not open the configured vault with the unlock code. Nothing was removed.");
     try
     {
-        if (!opened)
-        {
-            if (Vault.DriveLetterInUse || !Vault.Mount(code))
-                throw new IOException("Could not open the vault with the unlock code. Nothing was removed.");
-            opened = true;
-        }
-
         using var lease = new MountedRootLease(() => Vault.IsMounted
             ? new VaultObservation(VaultStatus.Unlocked, Vault.Letter[0])
             : new VaultObservation(VaultStatus.Locked));
-        string parent = Path.Combine(stamp, "vault-files");
-        Directory.CreateDirectory(parent);
-        foreach (string dir in Directory.GetDirectories(lease.Root))
-        {
-            string name = Path.GetFileName(dir);
-            if (name.Equals("WinVal-Move-Journal", StringComparison.OrdinalIgnoreCase)) continue;
-            if (Directory.EnumerateDirectories(dir).Any())
-                throw new IOException("\"" + name + "\" is not a flat folder. Nothing was removed.");
-            var manifest = VaultManifest.Capture(dir);
-            if (manifest.Length == 0) continue;
-            string destination = Path.Combine(parent, name);
-            var receipt = VerifiedUninstallExport.Export(lease, name, destination, manifest);
-            string files = Path.Combine(receipt.ExportPath, "files");
-            if (receipt.Files != manifest.Length || !VaultManifest.Verify(files, manifest))
-                throw new IOException("Export of \"" + name + "\" did not verify. Nothing was removed.");
-            Console.WriteLine("Verified vault folder " + name + " at " + receipt.ExportPath);
-        }
-
+        if (EncryptedFlatMoveJournal.FindOperationDirectories(lease).Length > 0 ||
+            Directory.EnumerateFileSystemEntries(lease.Root, ".prifol-copy-*", SearchOption.TopDirectoryOnly).Any())
+            throw new IOException("There is interrupted move data in the vault. Reopen WinVal to review it before uninstalling.");
+        return UninstallTree.Export(lease.Root, destination, (relative, attributes) =>
+            !relative.Contains('/') && attributes.HasFlag(FileAttributes.Directory) &&
+            (relative.Equals("WinVal-Move-Journal", StringComparison.OrdinalIgnoreCase) ||
+             attributes.HasFlag(FileAttributes.System) &&
+             (relative.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+              relative.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase))), lease.Recheck);
+    }
+    finally
+    {
         if (!Vault.TryDismount() || Vault.IsMounted)
-            throw new IOException("The vault is still open. Nothing was removed.");
+            throw new IOException("The vault could not be locked after export. No original files were removed.");
     }
-    catch
-    {
-        if (opened && Vault.IsMounted) { try { Vault.TryDismount(); } catch { } }
-        throw;
-    }
-}
-
-static void ConfirmVaultPointer(string exportedApp)
-{
-    string pointer = Path.Combine(WinValPaths.Root, "vault.path");
-    if (!File.Exists(pointer)) return;
-    string exportedPointer = Path.Combine(exportedApp, "vault.path");
-    string original = File.ReadAllText(pointer);
-    if (!File.Exists(exportedPointer) || File.ReadAllText(exportedPointer) != original)
-        throw new IOException("The exported vault.path does not match the original. Nothing was removed.");
-
-    string target = original.Trim();
-    if (target.Length == 0) return;
-    if (!Path.IsPathFullyQualified(target))
-        throw new IOException("vault.path is not an absolute path. Nothing was removed.");
-    string full = Path.GetFullPath(target);
-    if (VerifiedUninstallExport.LivesInsideInstallRoot(WinValPaths.Root, full))
-    {
-        string copy = Path.Combine(exportedApp, Path.GetRelativePath(Path.GetFullPath(WinValPaths.Root), full));
-        if (!File.Exists(copy))
-            throw new IOException("The vault file is inside WinVal and is missing from the verified export. Nothing was removed.");
-        Console.WriteLine("Vault file included in the verified export.");
-        return;
-    }
-
-    if (VerifiedUninstallExport.LivesInsideInstallRoot(WinValPaths.Backup, full))
-        throw new IOException("The vault file is inside the WinVal repair folder. Nothing was removed, and that file was not deleted.");
-    if (!File.Exists(full))
-        throw new IOException("The vault file named by vault.path is missing. Nothing was removed, and that file was not deleted.");
-    Console.WriteLine("Vault file left in place: " + full);
-}
-
-static bool VaultFileInside(string directory)
-{
-    string pointer = Path.Combine(WinValPaths.Root, "vault.path");
-    if (!File.Exists(pointer)) return false;
-    string target = File.ReadAllText(pointer).Trim();
-    if (!Path.IsPathFullyQualified(target)) return false;
-    return VerifiedUninstallExport.LivesInsideInstallRoot(directory, Path.GetFullPath(target));
 }
 
 static string ExportFailure(Exception ex) => ex switch

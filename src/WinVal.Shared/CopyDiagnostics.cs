@@ -22,9 +22,9 @@ public sealed class CopyGateException : IOException
     {
         string reason = stage switch
         {
-            CopyStage.SourceLocation => "Source location: choose a fresh folder directly inside the QA folder.",
+            CopyStage.SourceLocation => "Source location: choose an ordinary local folder that is separate from the vault.",
             CopyStage.SourcePreflight => "Source preflight: the folder could not be read, or it was not an eligible ordinary local folder.",
-            CopyStage.ProviderIdentity => "Provider identity: fresh verification did not confirm this exact mounted fixture.",
+            CopyStage.ProviderIdentity => "Provider identity: fresh verification did not confirm this exact mounted vault.",
             CopyStage.MountRootAttributes => "Windows mount root: the drive root was unavailable, redirected, or its attributes could not be read.",
             CopyStage.MountRootOpen => "Windows mount root: the root could not be held open.",
             CopyStage.MountRootResolve => "Windows mount root: Windows could not report the held root's native device.",
@@ -33,7 +33,7 @@ public sealed class CopyGateException : IOException
             CopyStage.CopyTransfer => "Copy transfer: a file or folder could not be read, written, or flushed.",
             CopyStage.StageVerification => "Staged copy verification: the source or staged files did not match.",
             CopyStage.CopyPromotion => "Copy commit: the verified stage could not be moved into its final folder.",
-            CopyStage.NtfsRequired => "NTFS required: the verified QA vault is not mounted as NTFS.",
+            CopyStage.NtfsRequired => "NTFS required: the verified vault is not mounted as NTFS.",
             CopyStage.PostCopyVerification => "Final verification: the committed copy or source could not be reverified.",
             _ => "Copy verification: the operation stopped for an unclassified reason."
         };

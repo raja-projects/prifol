@@ -13,14 +13,16 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
     private readonly string _source, _parent, _final;
     private readonly SafeFileHandle _sourceParent;
     private Snapshot? _destination, _quarantine;
+    private readonly Func<string>? _createOwnedStage;
     private Guid _heldOperation;
     private const uint Read = 0x80000000, ReadAttributes = 0x80, Delete = 0x10000;
     private const uint ShareRead = 1, ShareReadWrite = 3;
 
-    public WindowsFlatMoveBoundary(MountedRootLease mount, string source)
+    public WindowsFlatMoveBoundary(MountedRootLease mount, string source, Func<string>? createOwnedStage = null)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess) throw new PlatformNotSupportedException();
         _mount = mount;
+        _createOwnedStage = createOwnedStage;
         _source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
         _parent = Path.GetDirectoryName(_source) ?? throw new IOException("Ordinary source required.");
         var sourceRoot = Path.GetPathRoot(_source) ?? throw new IOException("Source volume unavailable.");
@@ -65,7 +67,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
     {
         CheckParent();
         _mount.Recheck();
-        VerifiedFolderCopy.Copy(_source, _final, targetValidation: _mount.Recheck);
+        VerifiedFolderCopy.Copy(_source, _final, targetValidation: _mount.Recheck, createOwnedStage: _createOwnedStage);
         _destination = Acquire(_final, exclusiveSource: false, folderDelete: false);
         var proof = Prove(_destination);
         VerifiedFlatFolderMove.VerifyCopy(original, proof);
@@ -291,6 +293,16 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         if (!string.Equals(Native(handle), @"\Device\VeraCryptVolume" + _mount.Root[0], StringComparison.OrdinalIgnoreCase))
             throw new IOException("The opened destination volume is not bound to the verified provider.");
     }
+
+    public bool HasPublishedOrQuarantinedCopy(Guid operation)
+    {
+        CheckParent();
+        _mount.Recheck();
+        return Exists(_final) || Exists(Quarantine(operation));
+    }
+
+    public string DestinationPath => _final;
+    public string RecoveryPath(Guid operation) => Quarantine(operation);
 
     private string Quarantine(Guid operation)
     {

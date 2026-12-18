@@ -13,13 +13,14 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     private readonly Guid _operation;
     private readonly SafeFileHandle _directory;
     private readonly FileStream _singleWriter;
-    private readonly JsonSerializerOptions _json = new()
+    private static readonly JsonSerializerOptions _json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         MaxDepth = 12,
     };
     private sealed record Envelope(string Source, FolderMoveState State);
+    private string StagePath => Path.Combine(_operationDirectory, "copy-stage");
     private string JournalPath => Path.Combine(_operationDirectory, "movejournal.json");
 
     public EncryptedFlatMoveJournal(MountedRootLease mount, string source, Guid operation, bool existing)
@@ -37,7 +38,7 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         if (!existing && !CreateDirectoryW(_operationDirectory, IntPtr.Zero))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         RequireOrdinaryDirectory(_operationDirectory);
-        _directory = CreateFileW(_operationDirectory, 0x80, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+        _directory = CreateFileW(_operationDirectory, 0x10080, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
         if (_directory.IsInvalid)
         {
             int number = Marshal.GetLastWin32Error();
@@ -67,14 +68,159 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         CheckBoundDirectory();
         if (!Path.Exists(JournalPath) && new FileInfo(JournalPath).LinkTarget is null) return null;
         RequireOrdinaryFile(JournalPath);
-        using var file = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (file.Length is < 1 or > 131072) throw new IOException("Unexpected journal contents.");
-        Envelope saved = JsonSerializer.Deserialize<Envelope>(file, _json) ?? throw new IOException("Invalid journal.");
+        Envelope saved = ReadEnvelope(JournalPath);
         if (saved.Source != _source || saved.State.Operation != _operation || saved.State.Version != 1)
             throw new IOException("Journal is not bound to the exact requested source and move.");
         VerifiedFlatFolderMove.ValidateTree(saved.State.Original);
         if (saved.State.Destination is not null) VerifiedFlatFolderMove.VerifyCopy(saved.State.Original, saved.State.Destination);
         return saved.State;
+    }
+
+    public static string[] FindOperationDirectories(MountedRootLease mount)
+    {
+        mount.Recheck();
+        string root = Path.Combine(mount.Root, "WinVal-Move-Journal");
+        if (!EntryExists(root)) return [];
+        RequireOrdinaryDirectory(root);
+        string[] paths = Directory.GetFileSystemEntries(root);
+        mount.Recheck();
+        return paths.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    public static string ReadRecoverySource(MountedRootLease mount, string operationDirectory, Guid operation)
+    {
+        mount.Recheck();
+        string root = Path.Combine(mount.Root, "WinVal-Move-Journal");
+        string expected = Path.Combine(root, operation.ToString("N"));
+        if (operation == Guid.Empty || !string.Equals(expected, operationDirectory, StringComparison.Ordinal))
+            throw new IOException("Unexpected move journal name.");
+        RequireOrdinaryDirectory(root);
+        RequireOrdinaryDirectory(expected);
+        var saved = ReadEnvelope(Path.Combine(expected, "movejournal.json"));
+        if (saved.State.Operation != operation || saved.State.Version != 1)
+            throw new IOException("The move journal identity does not match.");
+        mount.Recheck();
+        return saved.Source;
+    }
+
+    private static Envelope ReadEnvelope(string path)
+    {
+        RequireOrdinaryFile(path);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (file.Length is < 1 or > 131072) throw new IOException("Unexpected journal contents.");
+        var envelope = JsonSerializer.Deserialize<Envelope>(file, _json);
+        if (envelope is null || string.IsNullOrWhiteSpace(envelope.Source) || envelope.State is null ||
+            envelope.State.Original is null || envelope.State.Original.Entries is null)
+            throw new IOException("Invalid move journal.");
+        return envelope;
+    }
+
+    public string BeginStaging()
+    {
+        CheckBoundDirectory();
+        if (!CreateDirectoryW(StagePath, IntPtr.Zero))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        RequireOrdinaryDirectory(StagePath);
+        return StagePath;
+    }
+
+    public void ClearStaging()
+    {
+        CheckBoundDirectory();
+        if (!EntryExists(StagePath)) return;
+        var state = Read() ?? throw new IOException("Staging has no bound move journal.");
+        using var stage = HoldForRemoval(StagePath, directory: true);
+        var contents = Directory.GetFileSystemEntries(StagePath).Select(p => Path.GetFileName(p)!).ToArray();
+        if (contents.Any(p => p is not ("data" or "incomplete.txt")))
+            throw new IOException("Unexpected copy staging contents; WinVal left them in place.");
+        string dataPath = Path.Combine(StagePath, "data");
+        if (contents.Contains("data"))
+        {
+            using var data = HoldForRemoval(dataPath, directory: true);
+            var names = state.Original.Entries.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+            var staged = Directory.GetFileSystemEntries(dataPath);
+            if (staged.Any(p => !names.Contains(Path.GetFileName(p)!)))
+                throw new IOException("Unexpected staged files; WinVal left them in place.");
+            // Acquire all exact ordinary handles before removing anything.
+            var files = new List<SafeFileHandle>();
+            try
+            {
+                foreach (var file in staged) files.Add(HoldForRemoval(file, directory: false));
+                foreach (var file in files) MarkForRemoval(file);
+            }
+            finally { foreach (var file in files) file.Dispose(); }
+            MarkForRemoval(data);
+        }
+        if (contents.Contains("incomplete.txt"))
+        {
+            using var marker = HoldForRemoval(Path.Combine(StagePath, "incomplete.txt"), directory: false);
+            MarkForRemoval(marker);
+        }
+        MarkForRemoval(stage);
+    }
+
+    // The caller has verified completion or established that no destination or recovery folder exists.
+    public void ClearResolved()
+    {
+        CheckBoundDirectory();
+        ClearStaging();
+        var entries = Directory.GetFileSystemEntries(_operationDirectory)
+            .Where(p => Path.GetFileName(p) != "writer.lock").ToArray();
+        foreach (var entry in entries)
+        {
+            string name = Path.GetFileName(entry);
+            if (name != "movejournal.json" &&
+                !(name.StartsWith("journal-", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.Ordinal) &&
+                  Guid.TryParseExact(name[8..^4], "N", out _)))
+                throw new IOException("Unexpected move journal contents; WinVal left them in place.");
+            RequireOrdinaryFile(entry);
+        }
+        // Keep the authoritative record until after temporary receipts are removed.
+        foreach (var entry in entries.OrderBy(p => Path.GetFileName(p) == "movejournal.json"))
+        {
+            using var file = HoldForRemoval(entry, directory: false);
+            MarkForRemoval(file);
+        }
+        _singleWriter.Dispose();
+        using (var writer = HoldForRemoval(Path.Combine(_operationDirectory, "writer.lock"), directory: false))
+            MarkForRemoval(writer);
+        MarkForRemoval(_directory);
+    }
+
+    private SafeFileHandle HoldForRemoval(string path, bool directory)
+    {
+        CheckBoundDirectory();
+        if (directory) RequireOrdinaryDirectory(path); else RequireOrdinaryFile(path);
+        var handle = CreateFileW(path, 0x10080, 3, IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+        try
+        {
+            if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if (!GetFileInformationByHandle(handle, out var info))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            const uint reparse = 0x400, dir = 0x10;
+            var final = new System.Text.StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(handle, final, 1024, 2 | 8);
+            string expected = @"\Device\VeraCryptVolume" + _mount.Root[0] + path[2..];
+            if (n is 0 or >= 1024 || !string.Equals(expected, final.ToString().TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ||
+                (info.Attributes & reparse) != 0 || ((info.Attributes & dir) != 0) != directory || !directory && info.Links != 1)
+                throw new IOException("Move cleanup cannot establish the exact ordinary path.");
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    private void MarkForRemoval(SafeFileHandle handle)
+    {
+        _mount.Recheck();
+        if (!SetFileInformationByHandle(handle, 4, [1], 1))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    private static bool EntryExists(string path)
+    {
+        try { _ = File.GetAttributes(path); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     public void Flush(FolderMoveState evidence)
@@ -139,6 +285,20 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     }
 
     public void Dispose() { _singleWriter.Dispose(); _directory.Dispose(); }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeInfo
+    {
+        public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, ModifiedLow, ModifiedHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle h, out NativeInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, byte[] info, uint size);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint rights, uint share, IntPtr sec, uint disposition, uint flags, IntPtr template);
