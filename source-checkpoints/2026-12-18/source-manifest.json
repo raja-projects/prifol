@@ -1,0 +1,172 @@
+{
+  "installed-copy-candidate/App/Program.cs": {
+    "bytes": 15477,
+    "sha256": "124a7f6cb0babc8163cf7a1e76ef5cae093f889f1ffacef634a1f0390d9fa028",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/App/WinVal.csproj": {
+    "bytes": 390,
+    "sha256": "2e0e5e171c093547caa917f066f74d1d28a5c4d5b9e5a0c32cb3cf5665fa5df1",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/CopyDiagnostics.cs": {
+    "bytes": 3199,
+    "sha256": "cad17a8cc8e1b0eec0dfba7c798cc566d562dbf6440ea3b76db6eb9c1b5a776a",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/IVerifiedVaultLease.cs": {
+    "bytes": 115,
+    "sha256": "f3239c39487486a1948d1647d3da490672b67e9fbbe4703eba8243fc3e3dfc59",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/InstallPolicy.cs": {
+    "bytes": 4251,
+    "sha256": "db627310af1a8d54a9aea830b76ee2aabc49deee73991db281b9dcdffaa63ec7",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/LaunchPlan.cs": {
+    "bytes": 2362,
+    "sha256": "872d02fd01352933d36190022699cc769d829c3b621ece7c256bda3652a17b89",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/LocalVerifiedCopy.cs": {
+    "bytes": 8025,
+    "sha256": "4ac11abb3afbd0eff55b55f74fe7db54e2a0618f7c776cf565e40188f37e0425",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/MountedRootLease.cs": {
+    "bytes": 3519,
+    "sha256": "ea485d9ea45d423b234f8b21a0b085b99ce7a54a83c540783e3de16e4a838eff",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/PinnedStatusProbe.cs": {
+    "bytes": 2858,
+    "sha256": "e2bb52a3b7ea948df0cff47abb44be8aa8f83f7264220d60876e23aa50a6c9a9",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/StatusProof.cs": {
+    "bytes": 6709,
+    "sha256": "432d21b371fce9f5ad2a1abdbac19ad7cdc7ba96a5104842a4a4eb0b5a3903be",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/VaultManifest.cs": {
+    "bytes": 8923,
+    "sha256": "236fcfb689c4ef3e99b4a0b6b2e0d8d5ab4b9b9e3d1e15f56a9d6872fb5fdbfb",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/VerifiedFlatFolderMove.cs": {
+    "bytes": 9286,
+    "sha256": "733e79fea95682b1b96c64c0e649e147454118252542ce59ee53ca0710c143c0",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/VerifiedFolderCopy.cs": {
+    "bytes": 9077,
+    "sha256": "6818d921a31c2419ced20270c154cd7fac0d71baba6cabe0707ea9463f615999",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/VerifiedInstallFiles.cs": {
+    "bytes": 5216,
+    "sha256": "2ee7f850a4ed66f33c1b735eb68080cba7bed8da15209a25fabdcdc921427fc4",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/WinVal.InstallPolicy.csproj": {
+    "bytes": 181,
+    "sha256": "fe70bcc9b322dafa12fb250af537cd66ea1fdccd6b3ee28d441d3071dd7be567",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Core/WinValPaths.cs": {
+    "bytes": 490,
+    "sha256": "ad57274981272af6ca59dbdbc650f0b67f68be3742fb915ee4709ec658cac384",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Launcher/Program.cs": {
+    "bytes": 1467,
+    "sha256": "c0fde1ea1d6f330b7594135cdbb2e519ed04c26c5769dda3265ebc28048cbb50",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Launcher/wv.csproj": {
+    "bytes": 338,
+    "sha256": "e6563cefa99dd743328e856583704ed07c50475faaa4d51292f91c03f0001aab",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Setup/Program.cs": {
+    "bytes": 4644,
+    "sha256": "82e6a55ff01819bdc4311b8719fe284f6c6f7e1469213404dd1b2fbdf75562de",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Setup/WinVal.Setup.csproj": {
+    "bytes": 533,
+    "sha256": "eda451314142ac89a4ee62700e96d8dec2488d02e58e5726d8cd822b58ac5079",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Tests/GeneralTests.cs": {
+    "bytes": 7274,
+    "sha256": "6fa4faa2139c2ae4a62b7d09a4ad9f30d3f263660a50db019e8977ac0fac507e",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Tests/Program.cs": {
+    "bytes": 6497,
+    "sha256": "f1bc8ea38949e94702e6878b28934582e9f9b206f82da6d247fac9f32a49f44a",
+    "source": "source-only installed copy candidate"
+  },
+  "installed-copy-candidate/Tests/WinVal.Policy.Tests.csproj": {
+    "bytes": 355,
+    "sha256": "fcc49061464272bd2861dc878c23b9caeb6459a6b6e288b7f522878c3c555591",
+    "source": "source-only installed copy candidate"
+  },
+  "unwired-native-move-delta/Core/EncryptedFlatMoveJournal.cs": {
+    "bytes": 8967,
+    "sha256": "93bf3e7db7c945e0017af842d122a0f123ddfba670d79f50939d4af03a00b702",
+    "source": "standalone, unwired native Move source"
+  },
+  "unwired-native-move-delta/Core/WindowsFlatMoveBoundary.cs": {
+    "bytes": 21424,
+    "sha256": "2619f94810b2a98c5ec6088fea8ffb09c442f9eed56186481891de700cf717fe",
+    "source": "standalone, unwired native Move source"
+  },
+  "patches/installer-and-launcher-review.patch": {
+    "bytes": 88694,
+    "sha256": "685a9eb7059ff792c546eff1faffa41d7f2ca27810344ab1551a5a108b1c8c03",
+    "source": "combined launcher/setup source review patch"
+  },
+  "patches/backup-lifecycle-v3.patch": {
+    "bytes": 37369,
+    "sha256": "77cd7d835cc9baa1be0f28ad91ab361a1e6085ea6481f0d5a8c427e5dc65260d",
+    "source": "standalone backup lifecycle v3 patch"
+  },
+  "uninstall-export-v3-candidate/IVerifiedVaultLease.cs": {
+    "bytes": 115,
+    "sha256": "f3239c39487486a1948d1647d3da490672b67e9fbbe4703eba8243fc3e3dfc59",
+    "source": "standalone export v3 candidate"
+  },
+  "uninstall-export-v3-candidate/Offline.NuGet.Config": {
+    "bytes": 74,
+    "sha256": "9508cae5f76364f56e80eb97cb16493977243cf38e5cca6284e3d74f83b20a2c",
+    "source": "standalone export v3 candidate"
+  },
+  "uninstall-export-v3-candidate/SyntheticTests.cs": {
+    "bytes": 10857,
+    "sha256": "90f73d2b76d5e028dc93506de64baed64b617891163b2495c8c182163765e852",
+    "source": "standalone export v3 candidate"
+  },
+  "uninstall-export-v3-candidate/VaultManifest.cs": {
+    "bytes": 8923,
+    "sha256": "236fcfb689c4ef3e99b4a0b6b2e0d8d5ab4b9b9e3d1e15f56a9d6872fb5fdbfb",
+    "source": "standalone export v3 candidate"
+  },
+  "uninstall-export-v3-candidate/VerifiedUninstallExport.cs": {
+    "bytes": 15048,
+    "sha256": "99f8161a8c12d72d575f94523cae1e2a215edb022bcb3d9d8b2f169063b359bc",
+    "source": "standalone export v3 candidate"
+  },
+  "uninstall-export-v3-candidate/WinVal.ExportReview.csproj": {
+    "bytes": 237,
+    "sha256": "e3a628cc4876c4ca1fdf75d75f6929596380767c1b6dfb863648a89aacfc9ebe",
+    "source": "standalone export v3 candidate"
+  },
+  "README.md": {
+    "bytes": 1631,
+    "sha256": "5712cf5d8ed8e5e9ac9b14d13443fa93c647b47b3d775637a8da6b2f5a1fcd01",
+    "source": "checkpoint status authored for this snapshot"
+  }
+}

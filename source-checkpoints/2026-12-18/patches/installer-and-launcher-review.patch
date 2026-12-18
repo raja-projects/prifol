@@ -1,0 +1,1554 @@
+diff --git a/LAUNCHER-IDENTITY-REVIEW.md b/LAUNCHER-IDENTITY-REVIEW.md
+new file mode 100644
+index 0000000..d29eab4
+--- /dev/null
++++ b/LAUNCHER-IDENTITY-REVIEW.md
+@@ -0,0 +1,61 @@
++# WinVal launcher integrity source review
++
++Private source-only patch against the exact WinVal installed-move QA source ZIP
++(SHA-256 8B8C8F5E214C96C7D244C7CD6D18B15BE08FCCBB379A120A59FBE7E97F33701F).
++No current QA/install binaries, GitHub refs, system, user profile, or cloud deployment
++are changed.
++
++## Contract
++
++The launcher supports no arguments (open the fixed local WinVal panel) and
++`wv status` (verify the app, never execute it). Missing, malformed, replaced,
++unreadable, reparse/hardlink, non-local, or mismatched paths fail closed. Unknown
++args fail before file access; the existing but disabled `wv uninstall` command
++returns an explicit refusal without reading or launching an uninstaller. Setup
++and future uninstall/export work are out of scope.
++
++An immutable expected App digest is embedded at build. It is not read from a
++writable installed file, registry entry, environment variable, or command line.
++On Windows the lease holds the exact path's ancestor directories open without
++delete sharing and the proved app open without write/delete sharing until
++`Process.Start` returns. Each native handle must resolve to the exact ordinary
++local DOS path. The launcher uses no shell and sends only the fixed panel arg.
++The no-delete/write handle rules must be checked with actual Windows loader
++behavior; a native validation failure never falls back to File.Exists.
++
++This checks app integrity relative to a *trusted launcher/release*. It is not a
++security boundary against another process that can replace the launcher, nor
++proof of Authenticode, installer atomicity, release signing, or ordinary people
++outside the named QA environment accepting the build.
++
++## Reproducible packaging order, no new dependencies
++
++1. Publish and sign the exact final WinVal.exe first, if applicable.
++2. Independently inspect/record its exact SHA-256 and write only the 64 hexadecimal
++   digits (or one LF/CRLF after them) into a trusted packaging scratch pin file.
++3. Publish the launcher with `-p:ApprovedAppPinFile=<absolute approved pin file>`;
++   inspect embedded resource `WinVal.Launcher.ApprovedAppPin.sha256`.
++4. Sign the exact final wv.exe if applicable, then hash both final App and
++   launcher; re-embed them in the existing installer pin manifest with its two
++   verified vendor pins. Verify all final hashes and install only in approved VM.
++   The app pin has no circular dependency on the launcher digest.
++5. A generic build with no pin intentionally cannot report verified status or
++   launch. Never retrofit a writable after-install pin.
++
++## Test plan and independent Windows gate
++
++Synthetic policy tests: `dotnet run --project Tests/LauncherIdentity/LauncherIdentity.Tests.csproj -c Release`.
++This tests the actual policy source, hashing, refusal paths and held-lease
++lifetime using synthetic bytes and fake process callbacks only. It also compiles
++the Win32 adapter without invoking it.
++
++Still required on a fresh authorized standard-user Windows client VM with the
++new exact isolated binary digests and normal protections: install normally,
++validate expected first command resolution (`where wv`), status verifying without
++new process, valid panel startup, wrong digest, absent executable, hard link,
++junction/symlink, invalid/missing embedded pin, attempted concurrent file or
++ancestor replacement while verification is held, nonzero disabled uninstall
++without data or registry mutation, and ordinary app Exit. Repeat on Windows 11.
++Do not install this source projection on HP or overwrite the currently pinned
++guest binary. No signature, Windows process, real Move, or uninstall claim from
++cloud synthetic tests.
+diff --git a/Launcher/LauncherIdentity.cs b/Launcher/LauncherIdentity.cs
+new file mode 100644
+index 0000000..970771d
+--- /dev/null
++++ b/Launcher/LauncherIdentity.cs
+@@ -0,0 +1,71 @@
++using System.Security.Cryptography;
++using System.Text;
++
++namespace WinVal.Launcher;
++
++internal interface ILaunchLease : IDisposable
++{
++    string AppPath { get; }
++}
++
++internal static class LauncherIdentity
++{
++    internal static byte[] ReadPin(Stream? source)
++    {
++        if (source is null) throw new InvalidDataException("Missing approved launcher package pin.");
++        Span<byte> buffer = stackalloc byte[67];
++        int n = 0, read;
++        while (n < buffer.Length && (read = source.Read(buffer[n..])) > 0) n += read;
++        if (n == 65 && buffer[64] == (byte)'\n' ||
++            n == 66 && buffer[64] == (byte)'\r' && buffer[65] == (byte)'\n') n = 64;
++        if (n != 64) throw new InvalidDataException("Invalid approved launcher package pin.");
++        foreach (byte b in buffer[..n])
++            if (!(b is >= (byte)'0' and <= (byte)'9' or >= (byte)'A' and <= (byte)'F' or >= (byte)'a' and <= (byte)'f'))
++                throw new InvalidDataException("Invalid approved launcher package pin.");
++        return Convert.FromHexString(Encoding.ASCII.GetString(buffer[..n]));
++    }
++
++    internal static void Verify(Stream installedOpenFile, ReadOnlySpan<byte> expected)
++    {
++        if (expected.Length != 32 ||
++            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(installedOpenFile), expected))
++            throw new InvalidDataException("The installed WinVal executable did not verify.");
++    }
++}
++
++internal static class LaunchCommand
++{
++    internal static int Run(string[] args, Func<ILaunchLease> acquire, Func<ILaunchLease, bool> start,
++        TextWriter stdout, TextWriter stderr)
++    {
++        bool status = args.Length == 1 && args[0].Equals("status", StringComparison.OrdinalIgnoreCase);
++        if (args.Length == 1 && args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
++        {
++            stderr.WriteLine("wv does not remove files or start an uninstaller.");
++            return 1;
++        }
++        if (args.Length != 0 && !status)
++        {
++            stderr.WriteLine("Usage: wv [status]");
++            return 2;
++        }
++        try
++        {
++            using ILaunchLease approved = acquire();
++            if (status)
++            {
++                stdout.WriteLine("Verified WinVal installation.");
++                return 0;
++            }
++            if (start(approved)) return 0;
++        }
++        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException
++            or System.ComponentModel.Win32Exception or PlatformNotSupportedException
++            or System.Security.SecurityException or InvalidOperationException or ArgumentException)
++        {
++            // Never display arbitrary paths, hashes, provider exceptions or user names.
++        }
++        stderr.WriteLine("WinVal could not be verified or opened. Nothing was changed.");
++        return 1;
++    }
++}
+diff --git a/Launcher/Program.cs b/Launcher/Program.cs
+index 5d035bc..738f907 100644
+--- a/Launcher/Program.cs
++++ b/Launcher/Program.cs
+@@ -1,49 +1,26 @@
+ using System.Diagnostics;
++using System.Reflection;
++using WinVal.Launcher;
+ using WinVal.Shared;
+ 
+-if (args.Length == 0)
+-    return Launch(WinValPaths.AppExe, "--panel");
++return LaunchCommand.Run(args, Acquire, StartWindow, Console.Out, Console.Error);
+ 
+-if (args.Length == 1)
++static ILaunchLease Acquire()
+ {
+-    if (args[0].Equals("status", StringComparison.OrdinalIgnoreCase))
+-    {
+-        Console.WriteLine(File.Exists(WinValPaths.AppExe) ? "WinVal is installed." : "WinVal is not installed.");
+-        return 0;
+-    }
+-    if (args[0].Equals("uninstall", StringComparison.OrdinalIgnoreCase))
+-        return Launch(Path.Combine(WinValPaths.Root, VerifiedInstallFiles.Setup), "--uninstall");
++    using Stream? pin = Assembly.GetExecutingAssembly()
++        .GetManifestResourceStream("WinVal.Launcher.ApprovedAppPin.sha256");
++    byte[] expected = LauncherIdentity.ReadPin(pin);
++    return WindowsAppLease.Acquire(WinValPaths.Root, expected);
+ }
+-Console.Error.WriteLine("Usage: wv [status|uninstall]");
+-return 2;
+ 
+-static int Launch(string path, string arg)
++static bool StartWindow(ILaunchLease approved)
+ {
+-    if (!File.Exists(path))
+-    {
+-        Console.Error.WriteLine("The verified WinVal installation was not found.");
+-        return 1;
+-    }
+-    try
+-    {
+-        var start = new ProcessStartInfo(path) { UseShellExecute = false };
+-        start.ArgumentList.Add(arg);
+-        using var process = Process.Start(start);
+-        if (process is null) return 1;
+-        if (arg == "--uninstall")
+-        {
+-            if (!process.WaitForExit(30_000))
+-            {
+-                Console.Error.WriteLine("Uninstall did not report a result. No removal is confirmed.");
+-                return 1;
+-            }
+-            return process.ExitCode;
+-        }
+-        return 0;
+-    }
+-    catch (System.ComponentModel.Win32Exception)
++    var start = new ProcessStartInfo(approved.AppPath)
+     {
+-        Console.Error.WriteLine("WinVal could not be opened.");
+-        return 1;
+-    }
++        UseShellExecute = false,
++        WorkingDirectory = Path.GetDirectoryName(approved.AppPath)!
++    };
++    start.ArgumentList.Add("--panel");
++    using var process = Process.Start(start);
++    return process is not null;
+ }
+diff --git a/Launcher/WindowsAppLease.cs b/Launcher/WindowsAppLease.cs
+new file mode 100644
+index 0000000..0735297
+--- /dev/null
++++ b/Launcher/WindowsAppLease.cs
+@@ -0,0 +1,98 @@
++using System.Runtime.InteropServices;
++using System.Text;
++using Microsoft.Win32.SafeHandles;
++
++namespace WinVal.Launcher;
++
++/// <summary>Holds the verified executable and every directory in its local path through CreateProcess.</summary>
++internal sealed class WindowsAppLease : ILaunchLease
++{
++    private readonly List<SafeFileHandle> _directories = [];
++    private FileStream? _file;
++    public string AppPath { get; }
++
++    private WindowsAppLease(string root) => AppPath = Path.Combine(root, "WinVal.exe");
++
++    internal static WindowsAppLease Acquire(string root, byte[] expected)
++    {
++        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
++        if (!Path.IsPathFullyQualified(root)) throw new IOException("Invalid WinVal directory.");
++        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
++        string? drive = Path.GetPathRoot(root);
++        if (drive is null || drive.Length != 3 || !char.IsAsciiLetter(drive[0]) || drive[1] != ':' || drive[2] != '\\' ||
++            new DriveInfo(drive).DriveType != DriveType.Fixed ||
++            !Path.GetFileName(root).Equals("WinVal", StringComparison.OrdinalIgnoreCase))
++            throw new IOException("Expected an ordinary installed local WinVal directory.");
++
++        var lease = new WindowsAppLease(root);
++        try
++        {
++            var pathChain = new Stack<string>();
++            for (DirectoryInfo? item = new(root); item is not null; item = item.Parent) pathChain.Push(item.FullName);
++            foreach (string directory in pathChain)
++                lease._directories.Add(OpenIdentity(directory, directory: true));
++
++            SafeFileHandle file = OpenIdentity(lease.AppPath, directory: false);
++            try { lease._file = new FileStream(file, FileAccess.Read); }
++            catch { file.Dispose(); throw; }
++            LauncherIdentity.Verify(lease._file, expected);
++            return lease;
++        }
++        catch { lease.Dispose(); throw; }
++    }
++
++    private static SafeFileHandle OpenIdentity(string path, bool directory)
++    {
++        const uint ReadAttributes = 0x80, ReadData = 0x80000000;
++        const uint ShareRead = 1, ShareReadWrite = 3, OpenExisting = 3;
++        const uint OpenReparsePoint = 0x00200000, BackupSemantics = 0x02000000;
++        var file = CreateFileW(path, directory ? ReadAttributes : ReadData, directory ? ShareReadWrite : ShareRead,
++            IntPtr.Zero, OpenExisting, OpenReparsePoint | (directory ? BackupSemantics : 0), IntPtr.Zero);
++        if (file.IsInvalid)
++        {
++            int error = Marshal.GetLastWin32Error(); file.Dispose(); throw new System.ComponentModel.Win32Exception(error);
++        }
++        try
++        {
++            if (!GetFileInformationByHandle(file, out Info info))
++                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
++            const uint DirectoryAttribute = 0x10, ReparseAttribute = 0x400;
++            if ((info.Attributes & ReparseAttribute) != 0 || ((info.Attributes & DirectoryAttribute) != 0) != directory ||
++                !directory && info.Links != 1)
++                throw new IOException("Nonordinary installed path.");
++
++            // No NT prefix equivalence or guessed alternate drive mapping is allowed.
++            var resolved = new StringBuilder(1024);
++            uint size = GetFinalPathNameByHandleW(file, resolved, (uint)resolved.Capacity, 8); // FILE_NAME_OPENED + VOLUME_NAME_DOS
++            string final = resolved.ToString();
++            if (size == 0 || size >= resolved.Capacity || !final.StartsWith(@"\\?\", StringComparison.Ordinal) ||
++                !string.Equals(Path.TrimEndingDirectorySeparator(final[4..]), Path.TrimEndingDirectorySeparator(path),
++                    StringComparison.OrdinalIgnoreCase))
++                throw new IOException("The held file was not at the exact required installed path.");
++            return file;
++        }
++        catch { file.Dispose(); throw; }
++    }
++
++    public void Dispose()
++    {
++        _file?.Dispose(); _file = null;
++        for (int i = _directories.Count - 1; i >= 0; i--) _directories[i].Dispose();
++        _directories.Clear();
++    }
++
++    [StructLayout(LayoutKind.Sequential, Pack = 4)]
++    private struct Info
++    {
++        public uint Attributes;
++        public ulong Created, Accessed, Modified;
++        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
++    }
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
++    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint mode, uint flags, IntPtr template);
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetFileInformationByHandle(SafeFileHandle h, out Info info);
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
++    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder path, uint size, uint flags);
++}
+diff --git a/Launcher/wv.csproj b/Launcher/wv.csproj
+index 50270a4..3728056 100644
+--- a/Launcher/wv.csproj
++++ b/Launcher/wv.csproj
+@@ -1,4 +1,7 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>wv</AssemblyName></PropertyGroup>
+   <ItemGroup><ProjectReference Include="..\Core\WinVal.InstallPolicy.csproj" /></ItemGroup>
+-</Project>
++  <ItemGroup Condition="'$(ApprovedAppPinFile)' != ''">
++    <EmbeddedResource Include="$(ApprovedAppPinFile)" LogicalName="WinVal.Launcher.ApprovedAppPin.sha256" />
++  </ItemGroup>
++</Project>
+diff --git a/SourceReview/SetupTransaction/Core/FreshInstallReplay.cs b/SourceReview/SetupTransaction/Core/FreshInstallReplay.cs
+new file mode 100644
+index 0000000..78c503f
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Core/FreshInstallReplay.cs
+@@ -0,0 +1,156 @@
++using System.Text.Json;
++using System.Text.Json.Serialization;
++
++namespace WinVal.PrivateReview;
++
++/// <summary>Read-only evidence: no write, resume, deletion or repair API is exposed by inspection.</summary>
++public interface IFreshInstallReadback
++{
++    PinnedFacts ReadVerifiedPins();
++    Presence Inspect(Slot slot);
++    AliasSnapshot ScanCommands(IReadOnlyList<string> names);
++    Ownership? ReadOwner(Slot slot);
++}
++
++public enum ReadbackStatus
++{
++    NoJournal, InvalidPlan, InvalidJournal, EvidenceUnavailable, OwnershipChangedOrUnrecorded,
++    InterruptedNoVerifiedResources, InterruptedVerifiedResources, InterruptedOutstandingIntent,
++    CompleteReadbackVerified
++}
++public sealed record ReadbackResult(ReadbackStatus Status, int VerifiedResources = 0, Part? Pending = null);
++
++public sealed class FreshInstallReplay(IFreshInstallReadback readback)
++{
++    private static readonly JsonSerializerOptions Options = new()
++    {
++        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
++        MaxDepth = 5
++    };
++    private const int MaxBytes = 32768, MaxRows = 12;
++
++    // This is a private evidence snapshot format for portable simulation, not an on-disk
++    // Windows journal implementation and not any reserved WinVal event/manifest schema.
++    public ReadbackResult InspectSnapshot(InstallPlan plan, Stream? input)
++    {
++        if (input is null) return new(ReadbackStatus.NoJournal);
++        try
++        {
++            byte[] buffer = new byte[MaxBytes + 1];
++            int length = 0, n;
++            while (length < buffer.Length && (n = input.Read(buffer.AsSpan(length))) != 0) length += n;
++            if (length is 0 or > MaxBytes) return new(ReadbackStatus.InvalidJournal);
++            using var document = JsonDocument.Parse(buffer.AsMemory(0, length), new JsonDocumentOptions { MaxDepth = 5 });
++            if (document.RootElement.ValueKind != JsonValueKind.Array ||
++                document.RootElement.GetArrayLength() is < 1 or > MaxRows ||
++                !StrictSnapshotShape(document.RootElement)) return new(ReadbackStatus.InvalidJournal);
++            var rows = document.Deserialize<InstallLog[]>(Options);
++            return Inspect(plan, rows);
++        }
++        catch (Exception e) when (e is JsonException || FreshInstallTransaction.Expected(e))
++        { return new(ReadbackStatus.InvalidJournal); }
++    }
++
++    public ReadbackResult Inspect(InstallPlan plan, IReadOnlyList<InstallLog>? saved)
++    {
++        if (!FreshInstallTransaction.ValidPlan(plan)) return new(ReadbackStatus.InvalidPlan);
++        if (saved is null) return new(ReadbackStatus.NoJournal);
++        if (saved.Count is < 1 or > MaxRows) return new(ReadbackStatus.InvalidJournal);
++        var hex = new[] { plan.WinValSha256, plan.LauncherSha256, plan.SetupSha256, plan.ProviderSha256, plan.FormatterSha256 }
++            .Select(Convert.ToHexString).ToArray();
++        string[] aliases = plan.Alias == "wv" ? ["wv"] : [plan.Alias, "wv"];
++        Slot[] slots = FreshInstallTransaction.BuildSlots(aliases, hex, plan.RegistrationMetadataSha256);
++
++        var receipts = new List<Ownership>();
++        Part? pending = null;
++        bool finished = false, stopped = false;
++        var rows = saved.ToArray();
++        if (rows[0] is null || rows[0] != new InstallLog(plan.Operation, JournalStage.Started))
++            return new(ReadbackStatus.InvalidJournal);
++        foreach (var row in rows.Skip(1))
++        {
++            if (row is null || row.Operation != plan.Operation || finished || stopped)
++                return new(ReadbackStatus.InvalidJournal);
++            switch (row.Stage)
++            {
++                case JournalStage.WriteIntent when row.Receipt is null && pending is null &&
++                    receipts.Count < slots.Length && row.Part == slots[receipts.Count].Part:
++                    pending = row.Part;
++                    break;
++                case JournalStage.OwnershipVerified when pending is not null && row.Part == pending &&
++                    row.Receipt is not null && receipts.Count < slots.Length &&
++                    FreshInstallTransaction.Matches(row.Receipt, slots[receipts.Count], plan.Operation) &&
++                    !receipts.Any(x => x.Identity == row.Receipt.Identity):
++                    receipts.Add(row.Receipt);
++                    pending = null;
++                    break;
++                case JournalStage.Completed when row.Part is null && row.Receipt is null &&
++                    pending is null && receipts.Count == slots.Length:
++                    finished = true;
++                    break;
++                case JournalStage.Stopped when row.Part is null && row.Receipt is null:
++                    stopped = true;
++                    break;
++                default: return new(ReadbackStatus.InvalidJournal);
++            }
++        }
++
++        try
++        {
++            var pins = readback.ReadVerifiedPins();
++            if (pins.Operation != plan.Operation ||
++                !new[] { pins.App, pins.Launcher, pins.Setup, pins.Provider, pins.Formatter }.SequenceEqual(hex) ||
++                pins.EmbeddedLauncherAppPin != hex[0] || pins.RegistrationMetadataSha256 != plan.RegistrationMetadataSha256)
++                return new(ReadbackStatus.EvidenceUnavailable, 0, pending);
++
++            int verified = 0;
++            for (int i = 0; i < slots.Length; i++)
++            {
++                Presence actual = readback.Inspect(slots[i]);
++                if (!Enum.IsDefined(actual) || actual == Presence.Unknown)
++                    return new(ReadbackStatus.EvidenceUnavailable, verified, pending);
++                if (i < receipts.Count)
++                {
++                    if (actual != Presence.Occupied || readback.ReadOwner(slots[i]) != receipts[i])
++                        return new(ReadbackStatus.OwnershipChangedOrUnrecorded, verified, pending);
++                    verified++;
++                }
++                else if (actual != Presence.Absent)
++                {
++                    // Even an object that looks plausibly ours is not proven owned without
++                    // its exact durable receipt. Never return a candidate for automatic cleanup.
++                    return new(ReadbackStatus.OwnershipChangedOrUnrecorded, verified, pending);
++                }
++            }
++            var alias = FreshInstallTransaction.CheckAliases(readback.ScanCommands(aliases), aliases, receipts);
++            if (alias != InstallReason.None) return new(alias == InstallReason.Shadowed
++                ? ReadbackStatus.OwnershipChangedOrUnrecorded : ReadbackStatus.EvidenceUnavailable, verified, pending);
++            if (finished) return new(ReadbackStatus.CompleteReadbackVerified, verified);
++            if (pending is not null) return new(ReadbackStatus.InterruptedOutstandingIntent, verified, pending);
++            return new(verified == 0 ? ReadbackStatus.InterruptedNoVerifiedResources : ReadbackStatus.InterruptedVerifiedResources, verified);
++        }
++        catch (Exception e) when (FreshInstallTransaction.Expected(e))
++        { return new(ReadbackStatus.EvidenceUnavailable, 0, pending); }
++    }
++
++    private static bool StrictSnapshotShape(JsonElement array)
++    {
++        foreach (var row in array.EnumerateArray())
++        {
++            if (!Fields(row, ["Operation", "Stage", "Part", "Receipt"])) return false;
++            var receipt = row.GetProperty("Receipt");
++            if (receipt.ValueKind != JsonValueKind.Null &&
++                !Fields(receipt, ["Part", "Name", "Operation", "Identity", "Digest"])) return false;
++        }
++        return true;
++    }
++
++    private static bool Fields(JsonElement obj, string[] exact)
++    {
++        if (obj.ValueKind != JsonValueKind.Object) return false;
++        var found = new HashSet<string>(StringComparer.Ordinal);
++        foreach (var p in obj.EnumerateObject())
++            if (!exact.Contains(p.Name, StringComparer.Ordinal) || !found.Add(p.Name)) return false;
++        return found.Count == exact.Length;
++    }
++}
+diff --git a/SourceReview/SetupTransaction/Core/FreshInstallTransaction.cs b/SourceReview/SetupTransaction/Core/FreshInstallTransaction.cs
+new file mode 100644
+index 0000000..911b38c
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Core/FreshInstallTransaction.cs
+@@ -0,0 +1,175 @@
++using System.Security.Cryptography;
++using System.Text;
++
++namespace WinVal.PrivateReview;
++
++public enum InstallStatus { Complete, RefusedBeforeWrite, IncompleteKeepForReview }
++public enum InstallReason { None, InvalidPlan, EvidenceUnavailable, Occupied, Shadowed, ExistingJournal, InterruptedOrUncertain }
++public enum Part { VerifiedFiles, SelectedAlias, BackupAlias, Registration }
++public enum JournalStage { Started, WriteIntent, OwnershipVerified, Completed, Stopped }
++public enum Presence { Absent, Occupied, Unknown }
++
++public sealed record InstallPlan(Guid Operation, string Alias, byte[] WinValSha256, byte[] LauncherSha256,
++    byte[] SetupSha256, byte[] ProviderSha256, byte[] FormatterSha256, string RegistrationMetadataSha256);
++public sealed record PinnedFacts(Guid Operation, string App, string Launcher, string Setup,
++    string Provider, string Formatter, string EmbeddedLauncherAppPin, string RegistrationMetadataSha256);
++public sealed record Slot(Part Part, string Name, string ExpectedDigest);
++public sealed record Ownership(Part Part, string Name, Guid Operation, string Identity, string Digest);
++public sealed record AliasHit(string Filename, Ownership? Receipt);
++public sealed record AliasSnapshot(bool IsComplete, IReadOnlyList<AliasHit> Hits);
++public sealed record InstallLog(Guid Operation, JournalStage Stage, Part? Part = null, Ownership? Receipt = null);
++public sealed record InstallOutcome(InstallStatus Status, InstallReason Reason, IReadOnlyList<Ownership> Receipts);
++
++/// <summary>All methods are single-operation adapters; no remove, replace, repair or rollback capability exists.</summary>
++public interface IFreshInstallStore
++{
++    PinnedFacts ReadVerifiedPins();
++    Presence Inspect(Slot slot);
++
++    // Attest completeness of current cmd directory/search order, aliases/macros if applicable,
++    // executable extensions (including PATHEXT and implicit extensions), and every relevant link/slot.
++    AliasSnapshot ScanCommands(IReadOnlyList<string> names);
++
++    // Must do its actual write from a fresh/atomically known absent state. A null result means no
++    // usable receipt, not proof that nothing was written. Never replace any existing object.
++    Ownership? TryCreateNew(Slot slot, Guid operation);
++    Ownership? ReadOwner(Slot slot);
++}
++
++/// <summary>Implementations must record intent durably before returning, preserve existing journals, and not auto-resume.</summary>
++public interface IFreshInstallJournal
++{
++    bool TryBegin(Guid operation);
++    void Flush(InstallLog row);
++}
++
++public sealed class FreshInstallTransaction(IFreshInstallStore store, IFreshInstallJournal journal)
++{
++    private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
++    {
++        "assoc","aux","break","call","cd","chcp","chdir","cls","cmd","color","con","copy","date","del",
++        "dir","echo","endlocal","erase","exit","for","ftype","goto","if","md","mkdir","mklink","move",
++        "nul","path","pause","popd","prn","prompt","pushd","rd","rem","ren","rename","rmdir","set",
++        "setlocal","shift","start","time","title","type","ver","verify","vol"
++    };
++
++    public InstallOutcome Run(InstallPlan plan)
++    {
++        if (!ValidPlan(plan)) return Refuse(InstallReason.InvalidPlan);
++        // Copy mutable byte arrays to strings once to make the approved inputs immutable for this attempt.
++        var digests = new[] { plan.WinValSha256, plan.LauncherSha256, plan.SetupSha256, plan.ProviderSha256, plan.FormatterSha256 }
++            .Select(Convert.ToHexString).ToArray();
++        string alias = plan.Alias;
++        string[] names = alias == "wv" ? ["wv"] : [alias, "wv"];
++        Slot[] slots = BuildSlots(names, digests, plan.RegistrationMetadataSha256);
++        var completed = new List<Ownership>();
++        try
++        {
++            var pins = store.ReadVerifiedPins();
++            if (pins.Operation != plan.Operation ||
++                !new[] { pins.App, pins.Launcher, pins.Setup, pins.Provider, pins.Formatter }.SequenceEqual(digests) ||
++                pins.EmbeddedLauncherAppPin != digests[0] || pins.RegistrationMetadataSha256 != plan.RegistrationMetadataSha256)
++                return Refuse(InstallReason.EvidenceUnavailable);
++            foreach (var slot in slots)
++            {
++                var p = store.Inspect(slot);
++                if (p == Presence.Unknown) return Refuse(InstallReason.EvidenceUnavailable);
++                if (p != Presence.Absent) return Refuse(InstallReason.Occupied);
++            }
++            var aliases = CheckAliases(store.ScanCommands(names), names, completed);
++            if (aliases != InstallReason.None) return Refuse(aliases);
++        }
++        catch (Exception e) when (Expected(e)) { return Refuse(InstallReason.EvidenceUnavailable); }
++
++        // Begin can itself lose a reply after committing. Never imply freshness or retry a failed begin.
++        bool started;
++        try { started = journal.TryBegin(plan.Operation); }
++        catch (Exception e) when (Expected(e)) { return Incomplete(); }
++        if (!started) return Refuse(InstallReason.ExistingJournal);
++        try
++        {
++            journal.Flush(new(plan.Operation, JournalStage.Started));
++            foreach (var slot in slots)
++            {
++                if (CheckAliases(store.ScanCommands(names), names, completed) != InstallReason.None ||
++                    store.Inspect(slot) != Presence.Absent)
++                    return Stop(plan.Operation, completed);
++                journal.Flush(new(plan.Operation, JournalStage.WriteIntent, slot.Part));
++                // A native adapter must still compare-and-create on the *actual* target; the
++                // earlier comparison is not an atomic lock against another writer.
++                Ownership? created = store.TryCreateNew(slot, plan.Operation);
++                if (created is null || !Matches(created, slot, plan.Operation) || completed.Any(x => x.Identity == created.Identity) || store.ReadOwner(slot) != created)
++                    return Stop(plan.Operation, completed);
++                journal.Flush(new(plan.Operation, JournalStage.OwnershipVerified, slot.Part, created));
++                completed.Add(created);
++            }
++            if (CheckAliases(store.ScanCommands(names), names, completed) != InstallReason.None ||
++                completed.Where((r, i) => store.ReadOwner(slots[i]) != r).Any())
++                return Stop(plan.Operation, completed);
++            journal.Flush(new(plan.Operation, JournalStage.Completed));
++            return new(InstallStatus.Complete, InstallReason.None, completed.ToArray());
++        }
++        catch (Exception e) when (Expected(e)) { return Stop(plan.Operation, completed); }
++    }
++
++    private InstallOutcome Stop(Guid id, List<Ownership> evidence)
++    {
++        try { journal.Flush(new(id, JournalStage.Stopped)); }
++        catch (Exception ex) when (Expected(ex)) { /* existing intent is retained for manual review */ }
++        return Incomplete(evidence);
++    }
++
++    internal static bool ValidPlan(InstallPlan p) => p.Operation != Guid.Empty && IsAllowedAlias(p.Alias) &&
++        p.RegistrationMetadataSha256 is { Length: 64 } && p.RegistrationMetadataSha256.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F') &&
++        new[] { p.WinValSha256, p.LauncherSha256, p.SetupSha256, p.ProviderSha256, p.FormatterSha256 }
++        .All(x => x is { Length: 32 } && x.AsSpan().IndexOfAnyExcept((byte)0) >= 0);
++
++    public static bool IsAllowedAlias(string value) => value is { Length: >= 2 and <= 4 } &&
++        value.All(c => c is >= 'a' and <= 'z') && !Reserved.Contains(value);
++
++    internal static InstallReason CheckAliases(AliasSnapshot snapshot, string[] names, IReadOnlyList<Ownership> own)
++    {
++        if (!snapshot.IsComplete) return InstallReason.EvidenceUnavailable;
++        var hits = snapshot.Hits;
++        foreach (var hit in hits)
++        {
++            // Adapter supplies all effective command objects, including earlier search locations;
++            // seeing our own shim plus a foreign competing match is still a refusal.
++            if (string.IsNullOrWhiteSpace(hit.Filename) || hit.Filename.IndexOfAny(['/', '\\', ':']) >= 0)
++                return InstallReason.EvidenceUnavailable;
++            string basename = hit.Filename.Split('.')[0];
++            if (!names.Contains(basename, StringComparer.OrdinalIgnoreCase)) continue;
++            if (hit.Receipt is null || !own.Contains(hit.Receipt) ||
++                !hit.Filename.Equals(hit.Receipt.Name, StringComparison.OrdinalIgnoreCase))
++                return InstallReason.Shadowed;
++        }
++        foreach (var ours in own.Where(x => x.Part is Part.SelectedAlias or Part.BackupAlias))
++            if (hits.Count(h => h.Receipt == ours && h.Filename.Equals(ours.Name, StringComparison.OrdinalIgnoreCase)) != 1)
++                return InstallReason.EvidenceUnavailable;
++        return InstallReason.None;
++    }
++
++    internal static Slot[] BuildSlots(string[] names, string[] pins, string registration)
++    {
++        const string fixedShim = "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n";
++        string tree = string.Join("\n", new[] { "WinVal.exe", pins[0], "wv.exe", pins[1], "WinVal.Setup.exe", pins[2],
++            "repair/WinVal.exe", pins[0], "repair/wv.exe", pins[1] });
++        var list = new List<Slot>
++        {
++            new(Part.VerifiedFiles, "WinVal", Hash(tree)),
++            new(Part.SelectedAlias, names[0] + ".cmd", Hash(fixedShim))
++        };
++        if (names.Length == 2) list.Add(new(Part.BackupAlias, "wv.cmd", Hash(fixedShim)));
++        list.Add(new(Part.Registration, "WinVal", registration));
++        return list.ToArray();
++    }
++
++    internal static bool Matches(Ownership r, Slot slot, Guid operation) => r.Part == slot.Part && r.Name == slot.Name &&
++        r.Operation == operation && !string.IsNullOrWhiteSpace(r.Identity) && r.Digest == slot.ExpectedDigest;
++    private static string Hash(string s) => Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(s)));
++    private static InstallOutcome Refuse(InstallReason why) => new(InstallStatus.RefusedBeforeWrite, why, []);
++    private static InstallOutcome Incomplete(IReadOnlyList<Ownership>? receipts = null) =>
++        new(InstallStatus.IncompleteKeepForReview, InstallReason.InterruptedOrUncertain, receipts?.ToArray() ?? []);
++    internal static bool Expected(Exception e) => e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or TimeoutException
++        or System.ComponentModel.Win32Exception or System.Security.SecurityException or ArgumentException or OperationCanceledException;
++}
+diff --git a/SourceReview/SetupTransaction/Core/WinVal.FreshInstall.Policy.csproj b/SourceReview/SetupTransaction/Core/WinVal.FreshInstall.Policy.csproj
+new file mode 100644
+index 0000000..b19bc5b
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Core/WinVal.FreshInstall.Policy.csproj
+@@ -0,0 +1,4 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings>
++    <Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
++</Project>
+diff --git a/SourceReview/SetupTransaction/Core/WindowsInstallEvidence.cs b/SourceReview/SetupTransaction/Core/WindowsInstallEvidence.cs
+new file mode 100644
+index 0000000..89b887e
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Core/WindowsInstallEvidence.cs
+@@ -0,0 +1,73 @@
++namespace WinVal.PrivateReview;
++
++public enum InstalledArtifact
++{
++    App, Launcher, Setup, RepairApp, RepairLauncher, SelectedShim, BackupShim
++}
++
++public sealed record InstallObjectId(Guid VolumeName, ulong VolumeSerial, ulong IdLow, ulong IdHigh,
++    long CreatedFileTimeUtc)
++{
++    public bool Complete => VolumeName != Guid.Empty && VolumeSerial != 0 &&
++        (IdLow != 0 || IdHigh != 0) && CreatedFileTimeUtc > 0;
++}
++
++public sealed record InstallFileEvidence(InstalledArtifact Artifact, InstallObjectId Id, long Size, string Sha256);
++public sealed record InstallFilesystemEvidence(InstallObjectId Root, InstallObjectId Repair, InstallObjectId ShimDirectory,
++    IReadOnlyList<InstallFileEvidence> Files);
++
++public enum FilesystemReadbackDecision
++{
++    EvidenceUnavailable, NoTrustedReceipt, ChangedOrUnverified, MatchesTrustedFilesystemReceipt
++}
++
++/// <summary>Only compares observations. Does not authenticate a prior receipt or authorize any mutation.</summary>
++public static class WindowsInstallEvidence
++{
++    internal const long MaxExecutableBytes = 192L * 1024 * 1024;
++    internal const string FixedShim = "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n";
++
++    internal static InstalledArtifact[] ExpectedArtifacts(string alias)
++    {
++        if (!FreshInstallTransaction.IsAllowedAlias(alias)) throw new ArgumentException("Invalid fixed alias scope.");
++        InstalledArtifact[] artifacts =
++            [InstalledArtifact.App, InstalledArtifact.Launcher, InstalledArtifact.Setup, InstalledArtifact.RepairApp,
++                InstalledArtifact.RepairLauncher, InstalledArtifact.SelectedShim];
++        return alias == "wv" ? artifacts : [.. artifacts, InstalledArtifact.BackupShim];
++    }
++
++    public static FilesystemReadbackDecision Compare(string alias, InstallFilesystemEvidence? observation,
++        InstallFilesystemEvidence? trustedReceipt)
++    {
++        if (!FreshInstallTransaction.IsAllowedAlias(alias) || !IsComplete(alias, observation))
++            return FilesystemReadbackDecision.EvidenceUnavailable;
++        if (!IsComplete(alias, trustedReceipt)) return FilesystemReadbackDecision.NoTrustedReceipt;
++        return observation!.Root == trustedReceipt!.Root && observation.Repair == trustedReceipt.Repair &&
++            observation.ShimDirectory == trustedReceipt.ShimDirectory &&
++            observation.Files.SequenceEqual(trustedReceipt.Files)
++            ? FilesystemReadbackDecision.MatchesTrustedFilesystemReceipt
++            : FilesystemReadbackDecision.ChangedOrUnverified;
++    }
++
++    internal static bool ValidHash(string? hash) => hash is { Length: 64 } &&
++        hash.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
++
++    internal static bool IsComplete(string alias, InstallFilesystemEvidence? value)
++    {
++        if (value is null || value.Root?.Complete != true || value.Repair?.Complete != true ||
++            value.ShimDirectory?.Complete != true || value.Files is null) return false;
++        InstalledArtifact[] slots = ExpectedArtifacts(alias);
++        if (value.Files.Count != slots.Length || value.Files.Any(f => f is null || f.Id?.Complete != true ||
++            !ValidHash(f.Sha256) || f.Size is <= 0 or > MaxExecutableBytes) ||
++            !value.Files.Select(f => f.Artifact).SequenceEqual(slots)) return false;
++
++        bool SameVolume(InstallObjectId a, InstallObjectId b) =>
++            a.VolumeName == b.VolumeName && a.VolumeSerial == b.VolumeSerial;
++        if (!SameVolume(value.Root, value.Repair) || !SameVolume(value.Root, value.ShimDirectory) ||
++            value.Files.Any(f => !SameVolume(value.Root, f.Id))) return false;
++
++        var ids = value.Files.Select(f => f.Id).Append(value.Root).Append(value.Repair).Append(value.ShimDirectory);
++        // Creation time is corroboration, never enough to make duplicate object IDs safe.
++        return ids.Select(x => (x.VolumeName, x.VolumeSerial, x.IdLow, x.IdHigh)).Distinct().Count() == slots.Length + 3;
++    }
++}
+diff --git a/SourceReview/SetupTransaction/Core/WindowsInstallFilesystemProbe.cs b/SourceReview/SetupTransaction/Core/WindowsInstallFilesystemProbe.cs
+new file mode 100644
+index 0000000..b1625c6
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Core/WindowsInstallFilesystemProbe.cs
+@@ -0,0 +1,209 @@
++using System.Runtime.InteropServices;
++using System.Security.Cryptography;
++using System.Text;
++using Microsoft.Win32.SafeHandles;
++
++namespace WinVal.PrivateReview;
++
++/// <summary>
++/// Ordinary fixed local NTFS only. Inspects the exact allowlisted installer items, not
++/// arbitrary profile content, an installation census or a command-resolution adapter.
++/// </summary>
++public static class WindowsInstallFilesystemProbe
++{
++    public static InstallFilesystemEvidence? Read(string alias)
++    {
++        if (!OperatingSystem.IsWindows() || !FreshInstallTransaction.IsAllowedAlias(alias)) return null;
++        try { return ReadWindows(alias); }
++        catch (Exception ex) when (FreshInstallTransaction.Expected(ex) ||
++            ex is PlatformNotSupportedException or NotSupportedException or DllNotFoundException or EntryPointNotFoundException)
++        { return null; }
++    }
++
++    private static InstallFilesystemEvidence? ReadWindows(string alias)
++    {
++        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
++        if (!Path.IsPathFullyQualified(local)) return null;
++        local = Path.TrimEndingDirectorySeparator(Path.GetFullPath(local));
++        string? driveRoot = Path.GetPathRoot(local);
++        if (driveRoot is null || driveRoot.Length != 3 || !char.IsAsciiLetter(driveRoot[0]) ||
++            driveRoot[1] != ':' || driveRoot[2] != '\\') return null;
++        var drive = new DriveInfo(driveRoot);
++        if (drive.DriveType != DriveType.Fixed || drive.DriveFormat != "NTFS") return null;
++
++        string root = Path.Combine(local, "WinVal");
++        string repair = Path.Combine(root, "repair");
++        string shims = Path.Combine(local, "Microsoft", "WindowsApps");
++        var opened = new List<Bound>();
++        try
++        {
++            var directories = new Dictionary<string, Bound>(StringComparer.OrdinalIgnoreCase);
++            void HoldDirectory(string exact)
++            {
++                if (directories.ContainsKey(exact)) return;
++                var parent = Directory.GetParent(exact)?.FullName;
++                if (parent is not null) HoldDirectory(parent);
++                var item = Open(exact, directory: true);
++                opened.Add(item); directories.Add(exact, item);
++            }
++            HoldDirectory(root); HoldDirectory(repair); HoldDirectory(shims);
++            var requested = new Dictionary<InstalledArtifact, string>
++            {
++                [InstalledArtifact.App] = Path.Combine(root, "WinVal.exe"),
++                [InstalledArtifact.Launcher] = Path.Combine(root, "wv.exe"),
++                [InstalledArtifact.Setup] = Path.Combine(root, "WinVal.Setup.exe"),
++                [InstalledArtifact.RepairApp] = Path.Combine(repair, "WinVal.exe"),
++                [InstalledArtifact.RepairLauncher] = Path.Combine(repair, "wv.exe"),
++                [InstalledArtifact.SelectedShim] = Path.Combine(shims, alias + ".cmd")
++            };
++            if (alias != "wv") requested.Add(InstalledArtifact.BackupShim, Path.Combine(shims, "wv.cmd"));
++
++            var targets = new List<(InstalledArtifact Artifact, Bound Handle)>();
++            foreach (var slot in WindowsInstallEvidence.ExpectedArtifacts(alias))
++            {
++                Bound reader = Open(requested[slot], directory: false);
++                opened.Add(reader); targets.Add((slot, reader));
++            }
++            var evidence = new List<InstallFileEvidence>();
++            string shimHash = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(WindowsInstallEvidence.FixedShim)));
++            foreach (var target in targets)
++            {
++                var actual = ReadFile(target.Artifact, target.Handle);
++                if (target.Artifact is InstalledArtifact.SelectedShim or InstalledArtifact.BackupShim && actual.Sha256 != shimHash)
++                    return null;
++                evidence.Add(actual);
++            }
++            // Keep all original handles open through the readback; re-open each exact path to
++            // compare the live binding with the originally read object, not just a stale hash.
++            foreach (var bound in opened)
++            {
++                using var fresh = Open(bound.Path, bound.Directory);
++                if (fresh.Id != bound.Id || GetIdentity(bound.Handle) != bound.Id) return null;
++            }
++            var result = new InstallFilesystemEvidence(directories[root].Id, directories[repair].Id,
++                directories[shims].Id, evidence.ToArray());
++            return WindowsInstallEvidence.IsComplete(alias, result) ? result : null;
++        }
++        finally
++        {
++            for (int i = opened.Count - 1; i >= 0; i--) opened[i].Dispose();
++        }
++    }
++
++    private static InstallFileEvidence ReadFile(InstalledArtifact tag, Bound bound)
++    {
++        Info info = Information(bound.Handle);
++        var length = ((ulong)info.SizeHigh << 32) | info.SizeLow;
++        long limit = tag is InstalledArtifact.SelectedShim or InstalledArtifact.BackupShim ? 1024 : WindowsInstallEvidence.MaxExecutableBytes;
++        if (length == 0 || length > (ulong)limit) throw new IOException("Unbounded installed member.");
++        RequireUnnamedStream(bound.Handle);
++        using var borrowed = new SafeFileHandle(bound.Handle.DangerousGetHandle(), ownsHandle: false);
++        using var stream = new FileStream(borrowed, FileAccess.Read);
++        string digest = Convert.ToHexString(SHA256.HashData(stream));
++        var again = Information(bound.Handle);
++        if (stream.Length != (long)length || again.Modified != info.Modified || GetIdentity(bound.Handle) != bound.Id)
++            throw new IOException("Installed member changed during evidence collection.");
++        return new(tag, bound.Id, (long)length, digest);
++    }
++
++    private static Bound Open(string path, bool directory)
++    {
++        if (!Path.IsPathFullyQualified(path) || path.Length >= 260) throw new IOException("Unsupported install path.");
++        var handle = CreateFileW(path, directory ? 0x80u : 0x80000000u, directory ? 3u : 1u, IntPtr.Zero,
++            3, 0x00200000u | (directory ? 0x02000000u : 0), IntPtr.Zero);
++        if (handle.IsInvalid)
++        {
++            int error = Marshal.GetLastWin32Error(); handle.Dispose();
++            throw new System.ComponentModel.Win32Exception(error);
++        }
++        try
++        {
++            var info = Information(handle);
++            const uint DirectoryFlag = 0x10, Reparse = 0x400,
++                OrdinaryFile = 0x01 | 0x20 | 0x80 | 0x2000;
++            if ((info.Attributes & Reparse) != 0 || ((info.Attributes & DirectoryFlag) != 0) != directory ||
++                !directory && (info.Links != 1 || (info.Attributes & ~OrdinaryFile) != 0))
++                throw new IOException("Nonordinary installed object.");
++            string resolved = FinalPath(handle, 8); // FILE_NAME_OPENED + VOLUME_NAME_DOS
++            if (!resolved.StartsWith(@"\\?\", StringComparison.Ordinal) ||
++                !string.Equals(Path.TrimEndingDirectorySeparator(resolved[4..]), Path.TrimEndingDirectorySeparator(path),
++                    StringComparison.OrdinalIgnoreCase))
++                throw new IOException("Unexpected held installed path.");
++            return new(path, directory, handle, GetIdentity(handle));
++        }
++        catch { handle.Dispose(); throw; }
++    }
++
++    private static InstallObjectId GetIdentity(SafeFileHandle handle)
++    {
++        if (!GetFileId(handle, 18, out var file, 24))
++            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
++        string volumePath = FinalPath(handle, 9); // FILE_NAME_OPENED + VOLUME_NAME_GUID
++        const string prefix = @"\\?\Volume{";
++        int close = volumePath.IndexOf('}');
++        if (!volumePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || close != prefix.Length + 36 ||
++            !Guid.TryParseExact(volumePath.AsSpan(prefix.Length, 36), "D", out Guid volume))
++            throw new IOException("No stable explicit volume name was returned.");
++        var evidence = new InstallObjectId(volume, file.VolumeSerial, file.Low, file.High, (long)Information(handle).Created);
++        if (!evidence.Complete) throw new IOException("Insufficient native object identity.");
++        return evidence;
++    }
++
++    private static void RequireUnnamedStream(SafeFileHandle handle)
++    {
++        var buffer = new byte[16384];
++        if (!GetStreamInfo(handle, 7, buffer, (uint)buffer.Length))
++            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
++        int next = BitConverter.ToInt32(buffer, 0), size = BitConverter.ToInt32(buffer, 4);
++        if (next != 0 || size is <= 0 or > 512 || size % 2 != 0 ||
++            Encoding.Unicode.GetString(buffer, 24, size) != "::$DATA")
++            throw new IOException("Unexpected installed member streams.");
++    }
++
++    private static Info Information(SafeFileHandle handle)
++    {
++        if (!GetFileInformationByHandle(handle, out var info))
++            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
++        return info;
++    }
++
++    private static string FinalPath(SafeFileHandle h, uint flags)
++    {
++        var value = new StringBuilder(1024);
++        uint n = GetFinalPathNameByHandleW(h, value, (uint)value.Capacity, flags);
++        if (n == 0 || n >= value.Capacity) throw new IOException("Native installed path unavailable.");
++        return value.ToString();
++    }
++
++    private sealed class Bound(string path, bool directory, SafeFileHandle handle, InstallObjectId id) : IDisposable
++    {
++        public string Path { get; } = path;
++        public bool Directory { get; } = directory;
++        public SafeFileHandle Handle { get; } = handle;
++        public InstallObjectId Id { get; } = id;
++        public void Dispose() => Handle.Dispose();
++    }
++
++    [StructLayout(LayoutKind.Sequential)]
++    private struct FileIdInfo { public ulong VolumeSerial, Low, High; }
++    [StructLayout(LayoutKind.Sequential, Pack = 4)]
++    private struct Info
++    {
++        public uint Attributes;
++        public ulong Created, Accessed, Modified;
++        public uint Serial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
++    }
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
++    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr sec, uint mode, uint flags, IntPtr template);
++    [DllImport("kernel32.dll", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
++    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetFileId(SafeFileHandle handle, int kind, out FileIdInfo info, uint bytes);
++    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
++    [return: MarshalAs(UnmanagedType.Bool)]
++    private static extern bool GetStreamInfo(SafeFileHandle handle, int kind, [Out] byte[] bytes, uint length);
++    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
++    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
++}
+diff --git a/SourceReview/SetupTransaction/FRESH-INSTALL-POLICY.md b/SourceReview/SetupTransaction/FRESH-INSTALL-POLICY.md
+new file mode 100644
+index 0000000..1a5fcd6
+--- /dev/null
++++ b/SourceReview/SetupTransaction/FRESH-INSTALL-POLICY.md
+@@ -0,0 +1,68 @@
++# WinVal fresh-install preflight and evidence policy (private source review)
++
++This is a cross-platform policy library and an in-memory test harness, not a new
++installer. No Windows disk/registry/alias adapter, repair, recovery execution,
++migration, uninstall, automatic retry, deletion, rollback or privilege change is
++implemented. The live review build is untouched.
++
++## Dependency
++
++Pair a future Windows adapter with the separate launcher integrity patch.
++Before a future installer writes anything, verified packaging evidence must
++match the exact app, launcher, setup, and both provider digests. In particular
++the embedded launcher App pin must equal the reviewed App bytes. Registration
++also has an independently verified digest for a canonical record of the owned
++per-user metadata. This policy does not replace signature and exact package
++verification.
++
++## Fresh aliases and ownership
++
++The selected name must have 2–4 lowercase ASCII letters and must not be a
++reserved device or known command-interpreter builtin. A distinct choice always
++keeps the fixed wv.cmd as backup; a default choice writes just one alias.
++No existing shim is allowed in this *fresh* path, even a known WinVal one.
++Unknown names, unresolved search scope, and any case-insensitive competing
++command in the applicable search order refuse before the journal starts.
++The command-discovery adapter must independently attest completeness, including
++current directory, ordered PATH, PATHEXT/implicit extensions, command resolution
++features and all pertinent filesystem object types. This review doesn't claim
++that a later shell with changed settings has the same resolution.
++
++Preflight checks all resource slots before committing either command. Before each
++operation the transaction rechecks relevant namespace and command evidence, then
++requires a durable per-resource intent. Only adapter operations that atomically
++create an absent target are representable. Files, each shim and Apps & Features
++metadata have scoped ownership receipts and fresh readback. Known shim receipts
++bind the exact currently approved shim bytes; file tree receipts bind the app,
++launcher, setup and both repair copy paths/bytes. The registration adapter must
++derive its digest from the approved canonical owned record. The policy marks
++Complete only after all receipts and the final command/ownership checks.
++
++## Interruption and release gate
++
++An unknown write result or unverified receipt is not permission to touch that
++object. Stop with status IncompleteKeepForReview and preserve known/unknown
++state, including a failed final flush. Never fabricate confirmation, delete
++anything, or silently resume. Existing or unavailable journal prevents a fresh
++retry. Journal data belongs to a separate private installation-evidence store,
++not events.jsonl, manifest.json, or the vault's file move journal.
++
++No multi-resource atomic transaction or power-loss guarantee is claimed.
++Before integration, prove on an authorized fresh standard-user x64 Windows VM:
++honest command resolver coverage (including case variants and foreign earlier
++matches), collision-safe CREATE_NEW without reparse points or hard links, atomic
++registry disposition with exact ownership, protected pin provenance, native
++installed-root verification, persisted intent and receipt ordering with
++interruption at every write, and conservative handling of reruns and partial
++state. Never infer ownership from path or name alone; preserve all foreign
++state. Do not wire a repair or uninstall action through this policy.
++
++## Validate
++
++```sh
++dotnet run --project Tests/WinVal.FreshInstall.Tests.csproj -c Release
++```
++
++All 26 checks passed in the Dot cloud using a portable checksum-verified .NET
++8.0.428 SDK. The fixtures, alias resolver, registry state, ownership reads and
++journals are synthetic. No actual WinVal install or Windows VM test happened.
+diff --git a/SourceReview/SetupTransaction/IdentityTests/Program.cs b/SourceReview/SetupTransaction/IdentityTests/Program.cs
+new file mode 100644
+index 0000000..07e2213
+--- /dev/null
++++ b/SourceReview/SetupTransaction/IdentityTests/Program.cs
+@@ -0,0 +1,44 @@
++using WinVal.PrivateReview;
++
++void Check(bool pass, string text)
++{
++    if (!pass) throw new Exception(text);
++    Console.WriteLine("PASS " + text);
++}
++var volume = new Guid("f989400a-b457-4cbf-9e86-3a710e4fc826");
++InstallObjectId Id(ulong low) => new(volume, 198, low, 17, 133681523105991112);
++InstallFileEvidence[] files = Enum.GetValues<InstalledArtifact>().Select((a, i) => new InstallFileEvidence(
++    a, Id((ulong)i + 5), 1024 + i, new string((char)('A' + i % 6), 64))).ToArray();
++var proof = new InstallFilesystemEvidence(Id(1), Id(2), Id(3), files);
++var rebuilt = proof with { Files = files.Select(f => f with { }).ToArray() };
++Check(WindowsInstallEvidence.Compare("pk", rebuilt, proof) == FilesystemReadbackDecision.MatchesTrustedFilesystemReceipt,
++    "separately constructed exact metadata and digest evidence matches existing trusted filesystem receipt");
++Check(WindowsInstallEvidence.Compare("pk", proof, null) == FilesystemReadbackDecision.NoTrustedReceipt,
++    "a plausible native observation cannot create retroactive ownership");
++Check(WindowsInstallEvidence.Compare("pk", proof with { Root = Id(41) }, proof) == FilesystemReadbackDecision.ChangedOrUnverified,
++    "same members beneath a replaced install directory do not match");
++var copied = files.ToArray(); copied[0] = files[0] with { Id = Id(100) };
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = copied }, proof) == FilesystemReadbackDecision.ChangedOrUnverified,
++    "byte-identical member at a different native object ID does not match");
++copied[0] = files[0] with { Id = files[0].Id with { CreatedFileTimeUtc = 1000 } };
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = copied }, proof) == FilesystemReadbackDecision.ChangedOrUnverified,
++    "same file ID with changed creation time is not trusted");
++copied[0] = files[0] with { Id = files[0].Id with { VolumeName = Guid.NewGuid() } };
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = copied }, proof) == FilesystemReadbackDecision.EvidenceUnavailable,
++    "same serial/file ID cannot qualify a different volume GUID");
++copied[0] = files[0] with { Id = files[1].Id with { CreatedFileTimeUtc = 1 } };
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = copied }, proof) == FilesystemReadbackDecision.EvidenceUnavailable,
++    "same underlying identity in two slots is ambiguous even with differing metadata");
++copied[0] = files[0] with { Sha256 = new string('B', 64) };
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = copied }, proof) == FilesystemReadbackDecision.ChangedOrUnverified,
++    "correct native identity cannot excuse changed bytes");
++var defaultProof = proof with { Files = files.Take(6).ToArray() };
++Check(WindowsInstallEvidence.Compare("wv", defaultProof, defaultProof) == FilesystemReadbackDecision.MatchesTrustedFilesystemReceipt,
++    "default alias expects one shim");
++Check(WindowsInstallEvidence.Compare("pk", defaultProof, proof) == FilesystemReadbackDecision.EvidenceUnavailable,
++    "custom alias requires both shims");
++Check(WindowsInstallEvidence.Compare("pk", proof with { Files = files.Reverse().ToArray() }, proof) ==
++    FilesystemReadbackDecision.EvidenceUnavailable, "wrong slot order refuses to attach trusted identity");
++Check(WindowsInstallEvidence.Compare("WV", proof, proof) == FilesystemReadbackDecision.EvidenceUnavailable,
++    "unapproved alias invalidates the scope");
++Console.WriteLine("Portable comparison only: native filesystem readback was not called.");
+diff --git a/SourceReview/SetupTransaction/IdentityTests/WinVal.NativeIdentity.Tests.csproj b/SourceReview/SetupTransaction/IdentityTests/WinVal.NativeIdentity.Tests.csproj
+new file mode 100644
+index 0000000..37d994c
+--- /dev/null
++++ b/SourceReview/SetupTransaction/IdentityTests/WinVal.NativeIdentity.Tests.csproj
+@@ -0,0 +1,3 @@
++<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
++<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
++</PropertyGroup><ItemGroup><ProjectReference Include="../Core/WinVal.FreshInstall.Policy.csproj" /></ItemGroup></Project>
+diff --git a/SourceReview/SetupTransaction/NATIVE-FILESYSTEM-READBACK.md b/SourceReview/SetupTransaction/NATIVE-FILESYSTEM-READBACK.md
+new file mode 100644
+index 0000000..2f6a5ce
+--- /dev/null
++++ b/SourceReview/SetupTransaction/NATIVE-FILESYSTEM-READBACK.md
+@@ -0,0 +1,47 @@
++# WinVal: Windows filesystem evidence preparation
++
++This patch adds a read-only adapter and a portable comparison test project on
++top of the private fresh-install replay source (ZIP SHA-256
++1158E221DEFB485FA2E749B23733C285133EFC68F80FF1ADE4C06CEED83CFD4F).
++No prior product source, installed package, public event/manifest schema, Windows
++registry, command resolver, backup or cleanup code is changed or connected.
++
++The Windows adapter opens only known current-profile WinVal members
++(WinVal.exe, wv.exe, WinVal.Setup.exe, two exact repair copies) and the intended
++per-user shim names. It holds each ordinary local NTFS parent and file handle
++through all verification; checks ordinary non-reparse types and single links,
++the only unnamed stream, and a bounded default-stream SHA-256 and size. The
++metadata uses a 128-bit FILE_ID_INFO + volume serial + Windows volume GUID and
++creation time, with exact DOS path check and fresh by-path identity readback
++while old handles remain held. Unknown, redirected, otherwise ineligible or
++unverifiable observations return no evidence, never an inferred absence.
++
++The observation does NOT create authorization or ownership. A separately
++authenticated prior creation receipt is required for any comparison. Neither an
++exact path and digest, nor an NTFS owner SID, nor an object ID that may be reused
++over time can independently prove historical installer ownership; this patch
++does not issue or authenticate a receipt. It does not examine unknown extra
++files or claim a complete install inventory or prove PATH resolution. It never
++writes, removes, launches, opens arbitrary selected paths, or grants recovery.
++
++## Results and remaining proof
++
++Using the cloud portable .NET 8 SDK, the Windows source compiled with warnings
++as errors. Twelve portable comparison assertions passed; the native probe was
++not invoked. Windows still needs an independently authorized fresh standard-user
++client VM test for normal NTFS default-stream and FILE_ID_INFO support, volume
++GUID resolution, independently held-share readback, missing/reparse/hardlink
++refusal, ordinary changed or replaced same-bytes files, and absent trusted
++receipt. API failures remain fail-closed. Before integrating Recovery, there
++also must be actual protected per-operation receipt storage with verified
++provenance, race-safe atomic writes, and separate HKCU/command resolver
++authority. No current UI/setup release is qualified by this patch.
++
++```sh
++dotnet run --project IdentityTests/WinVal.NativeIdentity.Tests.csproj -c Release
++```
++
++Official API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info
++- https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
++- https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+diff --git a/SourceReview/SetupTransaction/READBACK-REVIEW.md b/SourceReview/SetupTransaction/READBACK-REVIEW.md
+new file mode 100644
+index 0000000..163ddf0
+--- /dev/null
++++ b/SourceReview/SetupTransaction/READBACK-REVIEW.md
+@@ -0,0 +1,30 @@
++# Fresh WinVal setup: read-only interruption and restart evidence
++
++Applies to the private fresh-install policy source archive SHA-256
++083BB47C745A9A9CE2E107E30D6EBACDE1ACF2B49CF21DCB72DE2752286493B2.
++This adds read-only replay, not a repair, retry, deletion, rollback or Windows
++adapter. There is no public schema change. The JSON snapshot in tests is an
++internal fixture, not a specification for a new product file format. The
++current live installer and launcher are untouched.
++
++Replay requires Started, one durable WriteIntent per exact ordered slot, one
++matching immutable receipt per written slot, and a legitimate terminal marker.
++Missing, forged-looking unreceipted, reordered, malformed, duplicate-key,
++cross-operation and truncated evidence never authorizes a write. Outstanding
++intent has a separate incomplete status. Complete is only current verified
++readback, after new package pins, actual resource identities and command
++resolution match every durable receipt. It is not proof that the environment
++cannot change just after the check.
++
++Portable test command: dotnet run --project Tests/WinVal.FreshInstall.Tests.csproj -c Release.
++49 synthetic C# checks passed in the Dot cloud: 26 existing transaction checks
++and 23 fresh restart checks using write-through, flush, close and reopen of
++new synthetic scratch files with fake disk/registry/alias state. None launches
++or configures Windows.
++
++Still needed before integrating: a protected/unambiguous journal ownership
++boundary, tested native durable app/shim/registration compare-create semantics,
++coherent readback under concurrent namespace changes, real ordered Windows
++command identity and normal standard-user behavior, and real interrupted
++execution/power-loss qualification as appropriate. Public events.jsonl and
++manifest.json and the separate vaulted file-move journal are not touched.
+diff --git a/SourceReview/SetupTransaction/Tests/Program.cs b/SourceReview/SetupTransaction/Tests/Program.cs
+new file mode 100644
+index 0000000..6aa2429
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Tests/Program.cs
+@@ -0,0 +1,139 @@
++using WinVal.PrivateReview;
++using System.Security.Cryptography;
++using System.Text;
++
++var original = new InstallPlan(Guid.NewGuid(), "pk", Five(1), Five(2), Five(3), Five(4), Five(5), new string('A', 64));
++byte[] Five(byte x) => Enumerable.Repeat(x, 32).ToArray();
++void Check(bool ok, string label)
++{
++    if (!ok) throw new Exception(label);
++    Console.WriteLine("PASS " + label);
++}
++(InstallOutcome, Fake) Run(Action<Fake>? prepare = null, InstallPlan? plan = null)
++{
++    var p = plan ?? original; var fake = new Fake(p);
++    prepare?.Invoke(fake);
++    return (new FreshInstallTransaction(fake, fake).Run(p), fake);
++}
++var (outcome, env) = Run();
++Check(outcome.Status == InstallStatus.Complete && env.New.Count == 4 && env.Events.Last().Stage == JournalStage.Completed,
++    "fresh custom install records all four new resources before Complete");
++Check(env.New.Select(x => x.Name).SequenceEqual(["WinVal", "pk.cmd", "wv.cmd", "WinVal"]),
++    "both aliases planned before installation, ordered files/shims/registration");
++const string expectedShim = "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n";
++string shimDigest = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(expectedShim)));
++Check(env.New.Where(x => x.Part is Part.SelectedAlias or Part.BackupAlias).All(x => x.Digest == shimDigest),
++    "ownership receipts bind both shims to the exact unchanged template bytes");
++(outcome, env) = Run(plan: original with { Alias = "wv" });
++Check(outcome.Status == InstallStatus.Complete && env.New.Count == 3 &&
++    env.New.Count(e => e.Name == "wv.cmd") == 1, "default alias is created only once");
++Check(!FreshInstallTransaction.IsAllowedAlias("Wv") && !FreshInstallTransaction.IsAllowedAlias("con") &&
++    !FreshInstallTransaction.IsAllowedAlias("dir") && !FreshInstallTransaction.IsAllowedAlias("pk1"),
++    "upper-case, DOS reserved, known cmd built-in and nonletter aliases refused");
++foreach (string name in new[] { "PK.ExE", "Pk.CoM", "Pk.BaT", "wV.CMD", "wV.ExE" })
++{
++    (outcome, env) = Run(e => e.Foreign.Add(new(name, null)));
++    Check(outcome.Reason == InstallReason.Shadowed && env.New.Count == 0 && env.Events.Count == 0,
++        name + " occupied/shadowed refuses both aliases before any write");
++}
++(outcome, env) = Run(e => e.CompleteScan = false);
++Check(outcome.Reason == InstallReason.EvidenceUnavailable && env.New.Count == 0, "incomplete PATH resolution fails closed");
++(outcome, env) = Run(e => e.Pins = e.Pins with { EmbeddedLauncherAppPin = new string('B', 64) });
++Check(outcome.Reason == InstallReason.EvidenceUnavailable && env.Events.Count == 0, "launcher/app pin mismatch refuses before intent");
++(outcome, env) = Run(e => e.Pins = e.Pins with { RegistrationMetadataSha256 = new string('B', 64) });
++Check(outcome.Reason == InstallReason.EvidenceUnavailable && env.Events.Count == 0, "registered metadata digest must match exactly");
++(outcome, env) = Run(e => e.OccupiedPart = Part.Registration);
++Check(outcome.Reason == InstallReason.Occupied && env.New.Count == 0, "existing Apps and Features ownership is never assumed");
++(outcome, env) = Run(e => e.OccupiedPart = Part.BackupAlias);
++Check(outcome.Reason == InstallReason.Occupied && env.New.Count == 0, "occupied backup prevents any chosen-alias or file writes");
++(outcome, env) = Run(e => e.BeginAllowed = false);
++Check(outcome.Reason == InstallReason.ExistingJournal && env.New.Count == 0, "existing journal refuses fresh retry");
++(outcome, env) = Run(e => e.ThrowOnBegin = true);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 0,
++    "uncertain begin never retries or implies no journal");
++(outcome, env) = Run(e => e.RaceOnPart = Part.Registration);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.ForeignControlUntouched &&
++    env.New.Count == 3 && !env.Events.Any(x => x.Stage == JournalStage.Completed),
++    "foreign registration created after probe survives; known preceding resources retained");
++(outcome, env) = Run(e => e.UncertainOnPart = Part.SelectedAlias);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 2 && outcome.Receipts.Count == 1,
++    "write succeeded but receipt lost; known and uncertain resources retained, no auto recovery");
++(outcome, env) = Run(e => e.FailReceiptFor = Part.BackupAlias);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 3 && outcome.Receipts.Count == 2,
++    "failed durable receipt stops before registration and leaves the resource intact");
++(outcome, env) = Run(e => e.FailIntentFor = Part.SelectedAlias);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 1,
++    "failed write intent prevents the next write");
++(outcome, env) = Run(e => e.OmitOwnedAlias = true);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 2,
++    "owned shim must be seen exactly once in the effective resolution snapshot");
++(outcome, env) = Run(e => e.ShadowAfterRegistration = true);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 4,
++    "late conflicting alias stops completion without rolling back known or foreign resources");
++(outcome, env) = Run(e => e.ReplaceReadbackFor = Part.Registration);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 4,
++    "final ownership readback mismatch cannot report Complete");
++(outcome, env) = Run(e => e.FailCompleted = true);
++Check(outcome.Status == InstallStatus.IncompleteKeepForReview && env.New.Count == 4 && outcome.Receipts.Count == 4,
++    "uncertain final commit leaves full receipts for later manual review");
++Console.WriteLine("All adapters were synthetic. No registry, PATH, installation or mutation recovery calls.");
++(_, env) = Run();
++ReplayTests.Run(original, env.Pins, env.Events, env.New);
++
++
++sealed class Fake : IFreshInstallStore, IFreshInstallJournal
++{
++    private readonly Guid _operation;
++    private readonly Dictionary<Part, Ownership> _state = [];
++    public PinnedFacts Pins;
++    public readonly List<Ownership> New = [];
++    public readonly List<InstallLog> Events = [];
++    public readonly List<AliasHit> Foreign = [];
++    public bool CompleteScan = true, BeginAllowed = true, ThrowOnBegin, ForeignControlUntouched = true;
++    public bool OmitOwnedAlias, ShadowAfterRegistration, FailCompleted;
++    public Part? OccupiedPart, RaceOnPart, UncertainOnPart, FailReceiptFor, FailIntentFor, ReplaceReadbackFor;
++    private int _registrationReads;
++    public Fake(InstallPlan p)
++    {
++        _operation = p.Operation;
++        Pins = new(p.Operation, Convert.ToHexString(p.WinValSha256), Convert.ToHexString(p.LauncherSha256),
++            Convert.ToHexString(p.SetupSha256), Convert.ToHexString(p.ProviderSha256), Convert.ToHexString(p.FormatterSha256),
++            Convert.ToHexString(p.WinValSha256), p.RegistrationMetadataSha256);
++    }
++    public PinnedFacts ReadVerifiedPins() => Pins;
++    public Presence Inspect(Slot s) => OccupiedPart == s.Part || _state.ContainsKey(s.Part) ? Presence.Occupied : Presence.Absent;
++    public AliasSnapshot ScanCommands(IReadOnlyList<string> names)
++    {
++        var own = _state.Values.Where(x => x.Part is Part.SelectedAlias or Part.BackupAlias)
++            .Where(x => !OmitOwnedAlias || x.Part != Part.SelectedAlias).Select(x => new AliasHit(x.Name, x));
++        var aliases = Foreign.Concat(own);
++        if (ShadowAfterRegistration && _state.ContainsKey(Part.Registration))
++            aliases = aliases.Append(new("PK.EXE", null));
++        return new(CompleteScan, aliases.ToArray());
++    }
++    public Ownership? TryCreateNew(Slot s, Guid id)
++    {
++        if (!Events.Any(row => row.Stage == JournalStage.WriteIntent && row.Part == s.Part) || id != _operation || _state.ContainsKey(s.Part))
++            throw new Exception("Model detected mutation without intent or overwrite.");
++        if (RaceOnPart == s.Part) return null;
++        var result = new Ownership(s.Part, s.Name, id, "identity:" + s.Part, s.ExpectedDigest);
++        _state.Add(s.Part, result); New.Add(result);
++        return UncertainOnPart == s.Part ? null : result;
++    }
++    public Ownership? ReadOwner(Slot s)
++    {
++        if (!_state.TryGetValue(s.Part, out var result)) return null;
++        if (s.Part == Part.Registration && ReplaceReadbackFor == s.Part && ++_registrationReads > 1)
++            return result with { Identity = "foreign", Operation = Guid.Empty };
++        return result;
++    }
++    public bool TryBegin(Guid id) => ThrowOnBegin ? throw new IOException() : BeginAllowed && id == _operation;
++    public void Flush(InstallLog row)
++    {
++        if (row.Operation != _operation) throw new Exception("Unexpected journal identity");
++        if (row.Stage == JournalStage.WriteIntent && row.Part == FailIntentFor && FailIntentFor.HasValue ||
++            row.Stage == JournalStage.OwnershipVerified && row.Part == FailReceiptFor && FailReceiptFor.HasValue ||
++            row.Stage == JournalStage.Completed && FailCompleted) throw new IOException();
++        Events.Add(row);
++    }
++}
+diff --git a/SourceReview/SetupTransaction/Tests/ReplayTests.cs b/SourceReview/SetupTransaction/Tests/ReplayTests.cs
+new file mode 100644
+index 0000000..a1c2fbe
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Tests/ReplayTests.cs
+@@ -0,0 +1,107 @@
++using System.Text;
++using System.Text.Json;
++using WinVal.PrivateReview;
++
++internal static class ReplayTests
++{
++    internal static void Run(InstallPlan plan, PinnedFacts pins, IReadOnlyList<InstallLog> record,
++        IReadOnlyList<Ownership> all)
++    {
++        void Check(bool pass, string text)
++        {
++            if (!pass) throw new Exception(text);
++            Console.WriteLine("PASS " + text);
++        }
++
++        ReadbackResult Read(IReadOnlyList<InstallLog> snap, IEnumerable<Ownership> disk, Action<FakeRead>? config = null) =>
++            ReadText(JsonSerializer.Serialize(snap), disk, config);
++        ReadbackResult ReadText(string text, IEnumerable<Ownership> disk, Action<FakeRead>? config = null)
++        {
++            string root = Path.Combine(Path.GetTempPath(), "WinVal-Readback-" + Guid.NewGuid().ToString("N"));
++            Directory.CreateDirectory(root);
++            string exact = Path.Combine(root, "private-synthetic.snapshot.json");
++            try
++            {
++                using (var f = new FileStream(exact, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
++                {
++                    f.Write(Encoding.UTF8.GetBytes(text)); f.Flush(true);
++                }
++                // Real file handles closed/reopened, all installed/registry identities are fake.
++                var evidence = new FakeRead(pins, disk);
++                config?.Invoke(evidence);
++                using var reopened = new FileStream(exact, FileMode.Open, FileAccess.Read, FileShare.Read);
++                return new FreshInstallReplay(evidence).InspectSnapshot(plan, reopened);
++            }
++            finally { if (File.Exists(exact)) File.Delete(exact); Directory.Delete(root); }
++        }
++
++        var view = Read(record, all);
++        Check(view.Status == ReadbackStatus.CompleteReadbackVerified && view.VerifiedResources == 4,
++            "reopened completed snapshot reports verified only with exact installed ownership and alias evidence");
++        Check(new FreshInstallReplay(new FakeRead(pins, all)).InspectSnapshot(plan, null).Status == ReadbackStatus.NoJournal,
++            "missing journal never infers a complete installation");
++        var started = record.Take(1).ToArray();
++        Check(Read(started, []).Status == ReadbackStatus.InterruptedNoVerifiedResources,
++            "restart after Started before first write is distinct from complete");
++        view = Read(record.Take(2).ToArray(), []);
++        Check(view.Status == ReadbackStatus.InterruptedOutstandingIntent && view.Pending == Part.VerifiedFiles &&
++            view.VerifiedResources == 0, "durable initial intent with no creation is not a success or retry instruction");
++        view = Read(record.Take(4).ToArray(), all.Take(1));
++        Check(view.Status == ReadbackStatus.InterruptedOutstandingIntent && view.Pending == Part.SelectedAlias &&
++            view.VerifiedResources == 1, "restart after first exact receipt and before second write retains verified count");
++        Check(Read(record.Take(4).ToArray(), all.Take(2)).Status == ReadbackStatus.OwnershipChangedOrUnrecorded,
++            "installed-looking unreceipted alias is unverified even when operation and digest match");
++        Check(Read(record.Take(5).ToArray(), all.Take(2)).Status == ReadbackStatus.InterruptedVerifiedResources,
++            "restart after two durable receipts reports exact partial state only");
++        Check(Read(record.Take(record.Count-1).ToArray(), all).Status == ReadbackStatus.InterruptedVerifiedResources,
++            "all objects exist but missing Complete is never promoted");
++        Check(Read(record, all.Skip(1)).Status == ReadbackStatus.OwnershipChangedOrUnrecorded,
++            "missing exact file-root receipt object invalidates formerly complete setup");
++        Check(Read(record, all.Select(x => x.Part == Part.Registration ? x with { Identity = "foreign" } : x))
++            .Status == ReadbackStatus.OwnershipChangedOrUnrecorded, "foreign registration identity on reopened complete snapshot refuses");
++        Check(Read(record, all, a => a.Foreign = "Pk.bAT").Status == ReadbackStatus.OwnershipChangedOrUnrecorded,
++            "later case-insensitive command shadow invalidates complete readback");
++        Check(Read(record, all, a => a.CompleteAliases = false).Status == ReadbackStatus.EvidenceUnavailable,
++            "incomplete command discovery never claims completion");
++        Check(Read(record, all, a => a.BadPins = true).Status == ReadbackStatus.EvidenceUnavailable,
++            "changed provider or launcher pins block restart readback");
++        Check(Read(record, all, a => a.Unknown = Part.BackupAlias).Status == ReadbackStatus.EvidenceUnavailable,
++            "unknown target identity isn't absence");
++        var wrongOrder = record.ToArray(); wrongOrder[1] = wrongOrder[1] with { Part = Part.Registration };
++        Check(Read(wrongOrder, all).Status == ReadbackStatus.InvalidJournal, "out-of-order intent refuses");
++        var wrongId = record.ToArray(); wrongId[2] = wrongId[2] with { Operation = Guid.NewGuid() };
++        Check(Read(wrongId, all).Status == ReadbackStatus.InvalidJournal, "cross-operation journal mix refuses");
++        Check(Read([record[0], record[^1]], all).Status == ReadbackStatus.InvalidJournal, "premature Complete refuses");
++        Check(Read(record.Append(new InstallLog(plan.Operation, JournalStage.Stopped)).ToArray(), all)
++            .Status == ReadbackStatus.InvalidJournal, "records after terminal Complete refuse");
++        Check(Read(record.Take(5).Append(new InstallLog(plan.Operation, JournalStage.Stopped)).ToArray(), all.Take(2))
++            .Status == ReadbackStatus.InterruptedVerifiedResources, "a truthful stopped recovery after known writes never resumes");
++        string encoded = JsonSerializer.Serialize(record);
++        Check(ReadText(encoded[..^17], all).Status == ReadbackStatus.InvalidJournal, "truncated interrupted record does not infer commit");
++        string duplicated = encoded.Replace("\"Stage\":0", "\"Stage\":0,\"Stage\":1", StringComparison.Ordinal);
++        Check(duplicated != encoded && ReadText(duplicated, all).Status == ReadbackStatus.InvalidJournal, "duplicate serialized stage rejected");
++        string missing = encoded.Replace("\"Stage\":0,", "", StringComparison.Ordinal);
++        Check(missing != encoded && ReadText(missing, all).Status == ReadbackStatus.InvalidJournal, "missing serialized stage is not a default Started");
++        Check(ReadText(new string('x', 33000), all).Status == ReadbackStatus.InvalidJournal, "oversized journal stopped before parse");
++        Console.WriteLine("Readback used only freshly created test snapshots and in-memory inspection adapters; no Windows or setup execution.");
++    }
++
++    private sealed class FakeRead(PinnedFacts pins, IEnumerable<Ownership> disk) : IFreshInstallReadback
++    {
++        private readonly Dictionary<Part, Ownership> _objects = disk.ToDictionary(x => x.Part);
++        public string? Foreign;
++        public Part? Unknown;
++        public bool CompleteAliases = true, BadPins;
++        public PinnedFacts ReadVerifiedPins() => BadPins ? pins with { EmbeddedLauncherAppPin = new string('0', 64) } : pins;
++        public Presence Inspect(Slot s) => Unknown == s.Part ? Presence.Unknown :
++            _objects.ContainsKey(s.Part) ? Presence.Occupied : Presence.Absent;
++        public Ownership? ReadOwner(Slot s) => _objects.GetValueOrDefault(s.Part);
++        public AliasSnapshot ScanCommands(IReadOnlyList<string> names)
++        {
++            var known = _objects.Values.Where(x => x.Part is Part.SelectedAlias or Part.BackupAlias)
++                .Select(x => new AliasHit(x.Name, x));
++            if (Foreign is not null) known = known.Append(new AliasHit(Foreign, null));
++            return new(CompleteAliases, known.ToArray());
++        }
++    }
++}
+diff --git a/SourceReview/SetupTransaction/Tests/WinVal.FreshInstall.Tests.csproj b/SourceReview/SetupTransaction/Tests/WinVal.FreshInstall.Tests.csproj
+new file mode 100644
+index 0000000..37d994c
+--- /dev/null
++++ b/SourceReview/SetupTransaction/Tests/WinVal.FreshInstall.Tests.csproj
+@@ -0,0 +1,3 @@
++<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
++<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors>
++</PropertyGroup><ItemGroup><ProjectReference Include="../Core/WinVal.FreshInstall.Policy.csproj" /></ItemGroup></Project>
+diff --git a/Tests/LauncherIdentity/LauncherIdentity.Tests.csproj b/Tests/LauncherIdentity/LauncherIdentity.Tests.csproj
+new file mode 100644
+index 0000000..eae07fc
+--- /dev/null
++++ b/Tests/LauncherIdentity/LauncherIdentity.Tests.csproj
+@@ -0,0 +1,11 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <PropertyGroup>
++    <OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework>
++    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
++    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
++  </PropertyGroup>
++  <ItemGroup>
++    <Compile Include="../../Launcher/LauncherIdentity.cs" Link="LauncherIdentity.cs" />
++    <Compile Include="../../Launcher/WindowsAppLease.cs" Link="WindowsAppLease.cs" />
++  </ItemGroup>
++</Project>
+diff --git a/Tests/LauncherIdentity/Program.cs b/Tests/LauncherIdentity/Program.cs
+new file mode 100644
+index 0000000..b4677e8
+--- /dev/null
++++ b/Tests/LauncherIdentity/Program.cs
+@@ -0,0 +1,54 @@
++using System.Security.Cryptography;
++using System.Text;
++using WinVal.Launcher;
++
++static void Check(bool pass, string name)
++{
++    if (!pass) throw new Exception(name);
++    Console.WriteLine("PASS " + name);
++}
++static void Invalid(Action a, string title)
++{
++    try { a(); }
++    catch (InvalidDataException) { Check(true, title); return; }
++    throw new Exception(title);
++}
++static int Invoke(string[] args, Func<ILaunchLease> begin, Func<ILaunchLease, bool> launch)
++{
++    using var stdout = new StringWriter(); using var stderr = new StringWriter();
++    return LaunchCommand.Run(args, begin, launch, stdout, stderr);
++}
++
++byte[] original = "synthetic different bytes; never an executable"u8.ToArray();
++byte[] expected = SHA256.HashData(original);
++string hex = Convert.ToHexString(expected);
++Check(LauncherIdentity.ReadPin(new MemoryStream(Encoding.ASCII.GetBytes(hex))).SequenceEqual(expected), "exact pin");
++Check(LauncherIdentity.ReadPin(new MemoryStream(Encoding.ASCII.GetBytes(hex + "\r\n"))).SequenceEqual(expected), "allowed CRLF");
++Invalid(() => LauncherIdentity.ReadPin(null), "missing pin refused");
++Invalid(() => LauncherIdentity.ReadPin(new MemoryStream(Encoding.ASCII.GetBytes(hex + " "))), "unapproved trailing bytes refused");
++Invalid(() => LauncherIdentity.ReadPin(new MemoryStream(Encoding.ASCII.GetBytes(hex + "\nX"))), "more than one pin record refused");
++Invalid(() => LauncherIdentity.ReadPin(new MemoryStream(Encoding.ASCII.GetBytes(new string('Z', 64)))), "nonhex pin refused");
++Invalid(() => LauncherIdentity.Verify(new MemoryStream("tampered"u8.ToArray()), expected), "replaced app bytes refused");
++LauncherIdentity.Verify(new MemoryStream(original), expected);
++Check(true, "correct synthetic bytes accepted");
++
++int starts = 0, opened = 0;
++ILaunchLease Open() { opened++; return new Lease(); }
++bool Start(ILaunchLease l) { starts++; return l is Lease { Disposed: false }; }
++Check(Invoke(["status"], Open, Start) == 0 && opened == 1 && starts == 0, "status verifies without executing");
++Check(Invoke(["uninstall"], Open, Start) == 1 && opened == 1 && starts == 0, "uninstall refuses before any file or launch access");
++Check(Invoke(["--panel","arbitrary"], Open, Start) == 2 && opened == 1 && starts == 0, "invalid commands refuse before file access");
++Check(Invoke(["status"], () => throw new FileNotFoundException(), Start) == 1 && starts == 0, "missing app status fails closed");
++Check(Invoke([], () => throw new InvalidDataException(), Start) == 1 && starts == 0, "failed validation never reaches launch");
++var exact = new Lease();
++Check(Invoke([], () => exact, Start) == 0 && starts == 1 && exact.Disposed, "lease survives through launch callback and is disposed afterward");
++var failing = new Lease();
++Check(Invoke([], () => failing, _ => throw new System.ComponentModel.Win32Exception(32)) == 1 && failing.Disposed, "Windows launch failure preserves nonzero result and disposes lease");
++Console.WriteLine("No program was launched or installed by these tests.");
++
++sealed class Lease : ILaunchLease
++{
++    public bool Disposed { get; private set; }
++    public string AppPath => "synthetic-only";
++    public void Dispose() => Disposed = true;
++}
+diff --git a/Tests/WinVal.Policy.Tests.csproj b/Tests/WinVal.Policy.Tests.csproj
+index 0177003..fabcf92 100644
+--- a/Tests/WinVal.Policy.Tests.csproj
++++ b/Tests/WinVal.Policy.Tests.csproj
+@@ -1,4 +1,4 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>WinVal.Policy.Tests</AssemblyName></PropertyGroup>
+   <ItemGroup><ProjectReference Include="..\Core\WinVal.InstallPolicy.csproj" /></ItemGroup>
+-</Project>
++<ItemGroup><Compile Remove="LauncherIdentity/**/*.cs" /></ItemGroup></Project>

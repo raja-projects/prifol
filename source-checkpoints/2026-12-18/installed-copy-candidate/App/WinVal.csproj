@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net8.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>WinVal</AssemblyName></PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\Core\WinVal.InstallPolicy.csproj" /></ItemGroup>
+</Project>
