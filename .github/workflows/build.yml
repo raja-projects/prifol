@@ -49,7 +49,9 @@ jobs:
             'tests/VerifiedFolderCopy.Tests/VerifiedFolderCopy.Tests.csproj',
             'tests/VaultClose.Tests/VaultClose.Tests.csproj',
             'tests/VaultManifest.Tests/VaultManifest.Tests.csproj',
-            'tests/WinVal.Policy.Tests/WinVal.Policy.Tests.csproj'
+            'tests/WinVal.Policy.Tests/WinVal.Policy.Tests.csproj',
+            'tests/VerifiedUninstallExport.Tests/VerifiedUninstallExport.Tests.csproj',
+            'tests/VerifiedFlatMove.Tests/VerifiedFlatMove.Tests.csproj'
           )
           foreach ($project in $projects) {
             dotnet run --project $project --configuration Release --no-build
@@ -153,7 +155,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "wv.exe status exit $LASTEXITCODE"; exit $LASTEXITCODE }
           cmd /c "wv.cmd status"
           if ($LASTEXITCODE -ne 0) { Write-Host "wv.cmd status exit $LASTEXITCODE"; exit $LASTEXITCODE }
-          # Launch path only: wv starts the panel process and returns. It does not mount.
+          # Launch path only: wv starts WinVal and returns. It does not mount a vault.
           cmd /c "wv"
           if ($LASTEXITCODE -ne 0) { Write-Host "wv launch exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          $winval = @(Get-Process -Name WinVal -ErrorAction SilentlyContinue)
+          if ($winval.Count -lt 1) {
+            Write-Host "WinVal process was not running after wv."
+            exit 1
+          }
+          Write-Host "WinVal process is running after wv."
           Write-Host "wv shim and launch path succeeded. Vault mount was not tested."

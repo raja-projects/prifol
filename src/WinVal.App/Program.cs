@@ -27,13 +27,13 @@ internal static class Program
 
         if (args.Contains("--panel"))
         {
-            try { EventWaitHandle.OpenExisting(@"Local\WinVal.Show").Set(); return 0; } catch { }
+            try { EventWaitHandle.OpenExisting(WinValPaths.ShowEvent).Set(); return 0; } catch { }
         }
 
         using var mutex = new Mutex(true, @"Local\WinVal.Single", out var first);
         if (!first) return 0;
 
-        _show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\WinVal.Show");
+        _show = new EventWaitHandle(false, EventResetMode.AutoReset, WinValPaths.ShowEvent);
         new Thread(() => { while (true) { _show.WaitOne(); _want = true; } }) { IsBackground = true }.Start();
 
         var pump = new System.Windows.Forms.Timer { Interval = 400 };

@@ -1,4 +1,5 @@
 using WinVal.Shared;
+using WinVal.VaultOnly;
 
 namespace WinVal.App;
 
@@ -13,8 +14,10 @@ public sealed class MainForm : Form
     private readonly Button _create = new() { Text = "Create vault", Left = 16, Top = 152, Width = 110, Enabled = false };
     private readonly Button _open = new() { Text = "Open W:", Left = 134, Top = 152, Width = 90, Enabled = false };
     private readonly Button _lockAll = new() { Text = "Lock vault", Left = 16, Top = 190, Width = 110, Enabled = false };
+    private readonly Button _add = new() { Text = "Add folder", Left = 134, Top = 190, Width = 110, Enabled = false };
 
     private bool _unlocked;
+    private string _unlockCode = "";
     private readonly VaultCloseGuard _vaultClose = new();
 
     public MainForm()
@@ -29,6 +32,7 @@ public sealed class MainForm : Form
         _create.Click += (_, _) => CreateVault();
         _open.Click += (_, _) => OpenDrive();
         _lockAll.Click += (_, _) => Close();
+        _add.Click += (_, _) => AddFolder();
 
         Controls.Add(_lblCode);
         Controls.Add(_code);
@@ -39,6 +43,7 @@ public sealed class MainForm : Form
         Controls.Add(_create);
         Controls.Add(_open);
         Controls.Add(_lockAll);
+        Controls.Add(_add);
         AcceptButton = _unlockBtn;
 
         _lic.Text = Licence.Status;
@@ -58,7 +63,8 @@ public sealed class MainForm : Form
 
     private void TryUnlock()
     {
-        if (!Code.Verify(_code.Text)) { _msg.Text = "Wrong code."; _code.Clear(); return; }
+        string entered = _code.Text;
+        if (!Code.Verify(entered)) { _msg.Text = "Wrong code."; _code.Clear(); return; }
 
         if (Vault.Exists)
         {
@@ -67,7 +73,7 @@ public sealed class MainForm : Form
                 _msg.Text = "Drive W: is already in use.";
                 return;
             }
-            if (!Vault.Mount(_code.Text))
+            if (!Vault.Mount(entered))
             {
                 _msg.Text = "Could not open the vault.";
                 return;
@@ -75,6 +81,7 @@ public sealed class MainForm : Form
             _vaultClose.RecordSuccessfulMount();
         }
 
+        _unlockCode = entered;
         _unlocked = true;
         _msg.Text = "";
         _code.Clear();
@@ -84,6 +91,7 @@ public sealed class MainForm : Form
         _create.Enabled = !Vault.Exists;
         _open.Enabled = true;
         _lockAll.Enabled = true;
+        _add.Enabled = true;
         Reload();
 
         if (Vault.IsMounted) OpenDrive();
@@ -112,11 +120,10 @@ public sealed class MainForm : Form
         if (size.Length == 0) return;
         if (!int.TryParse(size, out var gb) || gb < 1 || gb > 50) { MessageBox.Show("Enter a number from 1 to 50."); return; }
 
-        var pw = Prompt("Password for the vault:", "");
-        if (pw.Length < 8) { MessageBox.Show("At least 8 characters."); return; }
+        if (_unlockCode.Length < 8) { MessageBox.Show("Enter your code first."); return; }
 
         Cursor = Cursors.WaitCursor;
-        var ok = Vault.Create(dlg.FileName, gb * 1024, pw);
+        var ok = Vault.Create(dlg.FileName, gb * 1024, _unlockCode);
         Cursor = Cursors.Default;
 
         if (!ok) { MessageBox.Show("Could not create the vault."); return; }
@@ -135,6 +142,84 @@ public sealed class MainForm : Form
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", Vault.Letter + "\\")
         { UseShellExecute = true });
     }
+
+    private void AddFolder()
+    {
+        if (!_unlocked) { _msg.Text = "Enter your code first."; return; }
+        if (!Vault.Exists)
+        {
+            MessageBox.Show(this, "No vault yet. Click Create vault first.", "WinVal",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!Vault.IsMounted)
+        {
+            _msg.Text = "The vault is not mounted.";
+            MessageBox.Show(this, "The vault is not mounted. Unlock it before adding a folder.",
+                "Vault not mounted", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        using var pick = new FolderBrowserDialog
+        {
+            Description = "Folder to move into the vault",
+            UseDescriptionForTitle = true
+        };
+        if (pick.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(pick.SelectedPath)) return;
+
+        if (MessageBox.Show(this,
+                "Move this folder into the vault? The original is removed only after the copy is verified.",
+                "Add folder", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
+            return;
+        if (!Vault.IsMounted)
+        {
+            MessageBox.Show(this, "The vault is not mounted. Unlock it before adding a folder.",
+                "Vault not mounted", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var operation = Guid.NewGuid();
+        try
+        {
+            Cursor = Cursors.WaitCursor;
+            using var lease = new MountedRootLease(ObserveVault);
+            using var boundary = new WindowsFlatMoveBoundary(lease, pick.SelectedPath);
+            using var journal = new EncryptedFlatMoveJournal(lease, pick.SelectedPath, operation, existing: false);
+            var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
+            if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered)
+            {
+                _msg.Text = "";
+                MessageBox.Show(this, "The folder was moved into the vault.", "WinVal",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            else
+            {
+                _msg.Text = "The move needs review.";
+                MessageBox.Show(this,
+                    "The move stopped for review. It was not reported as finished. Check the original folder and the vault before trying again.",
+                    "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception ex) when (IsMoveRefusal(ex))
+        {
+            string reason = ex is CopyGateException gate ? gate.Explain() : ex.Message;
+            _msg.Text = "Folder was not moved.";
+            MessageBox.Show(this, reason, "Folder was not moved", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            Cursor = Cursors.Default;
+        }
+    }
+
+    private static VaultObservation ObserveVault() =>
+        Vault.IsMounted
+            ? new VaultObservation(VaultStatus.Unlocked, Vault.Letter[0])
+            : new VaultObservation(VaultStatus.Locked);
+
+    private static bool IsMoveRefusal(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException
+            or System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException;
 
     private string Prompt(string label, string initial)
     {

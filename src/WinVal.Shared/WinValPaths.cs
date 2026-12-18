@@ -18,6 +18,7 @@ public static class WinValPaths
     public static string BrowserDir => Path.Combine(Root, "browse");
     public static string LogsDir    => Path.Combine(Root, "logs");
     public static string StopFlag   => Path.Combine(Root, "stopped.flag");
+    public const string ShowEvent = @"Local\WinVal.Show";
 
     public static string VeraCryptDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VeraCrypt");
