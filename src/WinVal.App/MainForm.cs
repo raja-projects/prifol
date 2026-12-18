@@ -22,7 +22,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "WinVal";
+        Text = "Files";
         ClientSize = new Size(368, 232);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -126,15 +126,46 @@ public sealed class MainForm : Form
 
         if (_unlockCode.Length < 8) { MessageBox.Show("Enter your code first."); return; }
 
+        bool created = false, mounted = false;
         Cursor = Cursors.WaitCursor;
-        var ok = Vault.Create(dlg.FileName, gb * 1024, _unlockCode);
-        Cursor = Cursors.Default;
+        try
+        {
+            created = Vault.Create(dlg.FileName, gb * 1024, _unlockCode);
+            if (created && !Vault.DriveLetterInUse) mounted = Vault.Mount(_unlockCode);
+        }
+        catch (Exception ex) when (CopyGateException.IsExpected(ex))
+        {
+            _msg.Text = created ? "Could not open the new vault." : "Could not create the vault.";
+        }
+        finally { Cursor = Cursors.Default; }
 
-        if (!ok) { MessageBox.Show("Could not create the vault."); return; }
-
+        if (!created) { MessageBox.Show(this, "Could not create the vault."); return; }
         _create.Enabled = false;
-        Reload();
-        MessageBox.Show("Vault created. Click Open W: to add files.");
+        if (mounted)
+        {
+            _vaultClose.RecordSuccessfulMount();
+            _msg.Text = "";
+            _open.Enabled = true;
+            _add.Enabled = true;
+            _lockAll.Enabled = true;
+            Reload();
+            return;
+        }
+
+        // The container was created; re-enable the existing masked login rather than
+        // attempting a second create or suggesting Open W: before a verified mount.
+        _unlockCode = "";
+        _unlocked = false;
+        _code.Clear();
+        _code.Enabled = true;
+        _unlockBtn.Enabled = true;
+        _lblCode.Text = "Enter your code";
+        _open.Enabled = false;
+        _add.Enabled = false;
+        _lockAll.Enabled = false;
+        _state.Text = "Vault created. Unlock to open it.";
+        _msg.Text = Vault.DriveLetterInUse ? "Drive W: is already in use." : "Could not open the new vault.";
+        _code.Focus();
     }
 
     private void OpenDrive()

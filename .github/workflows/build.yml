@@ -143,6 +143,15 @@ jobs:
           & "$PWD\dist\WinVal.Setup.exe"
           if ($LASTEXITCODE -ne 0) { Write-Host "Setup exit $LASTEXITCODE"; exit $LASTEXITCODE }
 
+          $installedSetup = Join-Path $env:LOCALAPPDATA "WinVal\WinVal.Setup.exe"
+          if (-not (Test-Path $installedSetup -PathType Leaf)) { Write-Host "Persistent setup image missing"; exit 1 }
+          if ((Get-FileHash -Algorithm SHA256 "$PWD\dist\WinVal.Setup.exe").Hash -ne (Get-FileHash -Algorithm SHA256 $installedSetup).Hash) {
+            Write-Host "Persistent setup image is not the packaged inner executable"; exit 1
+          }
+          $uninstall = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\WinVal').UninstallString
+          if ($uninstall -cne ('"' + $installedSetup + '" --uninstall')) {
+            Write-Host "UninstallString does not reference the verified persistent image"; exit 1
+          }
           $installed = Join-Path $env:LOCALAPPDATA "WinVal\wv.exe"
           $shim = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\wv.cmd"
           if (-not (Test-Path $installed)) { Write-Host "Installed wv.exe missing"; exit 1 }

@@ -400,6 +400,8 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         CheckParent();
         _mount.Recheck();
         using var restored = Acquire(_source, exclusiveSource: true, folderDelete: false);
+        // Source files are held with share 0 and folders cannot be retired recursively.
+        // Keep the boundary checked every file and fully hash at this interval or before any directory retirement.
         const int fullFileInterval = 32;
         int sinceFull = 0;
         void CheckBound()

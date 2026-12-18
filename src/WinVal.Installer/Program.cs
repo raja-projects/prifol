@@ -6,12 +6,18 @@ using WinVal.VaultOnly;
 
 Console.Title = "WinVal Setup";
 
-if (args.Contains("--uninstall")) return Uninstall();
+if (args.Contains("--uninstall") || args.Contains("--from-temp")) return DispatchUninstall(args);
 
 Console.WriteLine("WinVal - installing");
 foreach (var p in Process.GetProcessesByName("WinVal")) { try { p.Kill(); } catch { } }
 Thread.Sleep(1500);
 WinValPaths.Ensure();
+try { PersistSetupImage(); }
+catch (Exception ex) when (CopyGateException.IsExpected(ex))
+{
+    Console.WriteLine("Setup stopped before registering uninstall: " + ex.Message);
+    return 1;
+}
 
 var listFile = Path.Combine(WinValPaths.Root, "folders.dat");
 if (!File.Exists(listFile)) File.WriteAllLines(listFile, new[] { WinValPaths.StoreDir });
@@ -56,19 +62,19 @@ using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\Cu
     u.SetValue("Publisher", "WinVal Labs");
     u.SetValue("DisplayIcon", WinValPaths.AppExe);
     u.SetValue("InstallLocation", WinValPaths.Root);
-    u.SetValue("UninstallString", "\"" + Environment.ProcessPath + "\" --uninstall");
+    u.SetValue("UninstallString", "\"" + InstalledSetupPath() + "\" --uninstall");
     u.SetValue("NoModify", 1, RegistryValueKind.DWord);
     u.SetValue("NoRepair", 1, RegistryValueKind.DWord);
 }
 
 Console.WriteLine("[7/7] Command shortcut");
-var shimDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps");
-File.WriteAllText(Path.Combine(shimDir, "wv.cmd"), "@echo off\r\n\"%LOCALAPPDATA%\\WinVal\\wv.exe\" %*\r\n");
+bool shimInstalled = InstallOwnedShim();
 
 Process.Start(new ProcessStartInfo(WinValPaths.AppExe) { UseShellExecute = true });
 
 Console.WriteLine();
-Console.WriteLine("Done. Type wv in Command Prompt to open WinVal.");
+Console.WriteLine(shimInstalled ? "Done. Type wv in Command Prompt to open WinVal." :
+    "Done. The existing command shortcut was preserved; wv may not open WinVal on this account.");
 Thread.Sleep(2500);
 return 0;
 
@@ -161,6 +167,137 @@ static void Copy(string from, string to)
     try { File.Delete(to + ":Zone.Identifier"); } catch { }
 }
 
+static string InstalledSetupPath() => Path.Combine(WinValPaths.Root, SetupSelfCopy.InstalledName);
+
+static string WvShimPath() => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "Microsoft", "WindowsApps", "wv.cmd");
+
+static void PersistSetupImage()
+{
+    string current = Environment.ProcessPath ?? throw new IOException("The current setup executable could not be located.");
+    string installed = InstalledSetupPath();
+    if (string.Equals(current, installed, StringComparison.OrdinalIgnoreCase))
+    {
+        _ = SetupSelfCopy.ReadImage(installed);
+        return;
+    }
+
+    using var rootPin = UninstallTree.PinPrivateLocalFolder(WinValPaths.Root);
+    if (Path.Exists(installed) || new FileInfo(installed).LinkTarget is not null)
+        _ = SetupSelfCopy.ReadImage(installed); // Refuse a redirected or non-regular installed path.
+    string stage = Path.Combine(WinValPaths.Root, ".setup-write-" + Guid.NewGuid().ToString("N") + ".tmp");
+    var proof = SetupSelfCopy.CopyCreateNew(current, stage);
+    File.Move(stage, installed, overwrite: true);
+    if (SetupSelfCopy.ReadImage(installed) != proof)
+        throw new IOException("The persistent setup executable could not be independently verified.");
+}
+
+static bool InstallOwnedShim()
+{
+    string shim = WvShimPath();
+    if (Path.Exists(shim) || new FileInfo(shim).LinkTarget is not null)
+    {
+        bool owned = ReadOwnedShim() is not null;
+        if (!owned) Console.WriteLine("  Existing wv.cmd was left unchanged.");
+        return owned;
+    }
+    Directory.CreateDirectory(Path.GetDirectoryName(shim)!);
+    using var pin = UninstallTree.PinPrivateLocalFolder(Path.GetDirectoryName(shim)!);
+    using var output = new FileStream(shim, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    output.Write(System.Text.Encoding.UTF8.GetBytes(SetupSelfCopy.OwnedShimText));
+    output.Flush(true);
+    return true;
+}
+
+static UninstallTree.FileProof? ReadOwnedShim()
+{
+    try
+    {
+        var cli = new FileInfo(WinValPaths.CliExe);
+        if (!cli.Exists || (cli.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return null;
+        string path = WvShimPath();
+        var info = new FileInfo(path);
+        byte[] expected = System.Text.Encoding.UTF8.GetBytes(SetupSelfCopy.OwnedShimText);
+        if (!info.Exists || info.Length != expected.Length || (info.Attributes & FileAttributes.ReparsePoint) != 0 ||
+            !SetupSelfCopy.IsOwnedShim(expected, Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", WinValPaths.CliExe))
+            return null;
+        var observed = UninstallTree.ReadFile(path);
+        string expectedSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(expected));
+        return observed.Bytes == expected.Length && observed.Sha256.Equals(expectedSha, StringComparison.OrdinalIgnoreCase)
+            ? observed : null;
+    }
+    catch (Exception ex) when (CopyGateException.IsExpected(ex)) { return null; }
+}
+
+static int DispatchUninstall(string[] arguments)
+{
+    string tempDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    string? self = Environment.ProcessPath;
+    if (self is null)
+    {
+        Console.WriteLine("Could not identify this setup executable. Nothing was removed.");
+        return 1;
+    }
+    SetupSelfCopy.ImageProof? ownedTemp = null;
+    try
+    {
+        if (arguments is ["--uninstall", "--from-temp", var value] &&
+            int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int id) &&
+            id > 0 && id != Environment.ProcessId)
+        {
+            if (!SetupSelfCopy.IsExactTempImage(self, tempDirectory) || Inside(WinValPaths.Root, self) ||
+                Inside(WinValPaths.Backup, self))
+                throw new IOException("The uninstall handoff image is not in the exact private temp location.");
+            using (var tempPin = UninstallTree.PinPrivateLocalFolder(tempDirectory))
+            {
+                var installed = SetupSelfCopy.ReadImage(InstalledSetupPath());
+                if (SetupSelfCopy.ReadImage(self) != installed)
+                    throw new IOException("The temporary uninstall image does not match the installed setup.");
+                ownedTemp = installed;
+            }
+            // Do not acquire the WinVal mutex or access payload files in the original install
+            // directory until the exact parent image has exited.
+            if (!SetupSelfCopy.WaitForVerifiedParent(id, InstalledSetupPath(), WinValPaths.Root, ownedTemp))
+                throw new IOException("The original setup did not exit or could not be verified within 30 seconds.");
+            return Uninstall();
+        }
+        if (arguments is not ["--uninstall"])
+            throw new IOException("The uninstall request did not have a valid handoff.");
+
+        if (Inside(WinValPaths.Root, self))
+        {
+            using var tempPin = UninstallTree.PinPrivateLocalFolder(tempDirectory);
+            if (Inside(WinValPaths.Root, tempDirectory) || Inside(WinValPaths.Backup, tempDirectory))
+                throw new IOException("Choose a private local temp outside the installation and repair folders.");
+            string copy = SetupSelfCopy.NewTempPath(tempDirectory);
+            var proof = SetupSelfCopy.CopyCreateNew(self, copy);
+            if (!SetupSelfCopy.IsExactTempImage(copy, tempDirectory) ||
+                proof != SetupSelfCopy.ReadImage(InstalledSetupPath()))
+                throw new IOException("The exact registered setup image could not be verified for uninstall.");
+            var start = new ProcessStartInfo(copy) { UseShellExecute = false, WorkingDirectory = tempDirectory };
+            start.ArgumentList.Add("--uninstall");
+            start.ArgumentList.Add("--from-temp");
+            start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            using var handoff = Process.Start(start) ?? throw new IOException("The verified uninstall copy could not start.");
+            return 0; // Release the image handle inside the install root.
+        }
+        if (SetupSelfCopy.IsExactTempImage(self, tempDirectory))
+            throw new IOException("A temporary uninstall copy requires its verified handoff.");
+        return Uninstall();
+    }
+    catch (Exception ex) when (CopyGateException.IsExpected(ex))
+    {
+        Console.WriteLine(ex.Message);
+        Console.WriteLine("Uninstall did not start. Nothing was removed.");
+        return 1;
+    }
+    finally
+    {
+        if (ownedTemp is not null && !SetupSelfCopy.TryScheduleOwnTempCleanup(self, tempDirectory, ownedTemp))
+            Console.WriteLine("The verified temporary setup may remain in your temp folder: " + self);
+    }
+}
+
 static int Uninstall()
 {
     Console.WriteLine("Removing WinVal...");
@@ -178,6 +315,7 @@ static int Uninstall()
     try
     {
         if (!TryAuthorize(out string code)) return 1;
+        var ownedShim = ReadOwnedShim();
         // A drive letter by itself does not identify this container; mount the configured file ourselves.
         if (Vault.DriveLetterInUse)
             throw new IOException("Lock the vault and free drive W: before uninstalling.");
@@ -188,7 +326,7 @@ static int Uninstall()
         bool repairExists = Directory.Exists(WinValPaths.Backup);
         if (!rootExists && !repairExists && container.Length == 0)
         {
-            RemoveIntegration();
+            RemoveIntegration(ownedShim);
             return 0;
         }
 
@@ -277,7 +415,7 @@ static int Uninstall()
 
         if (appProof is not null) UninstallTree.RemoveVerifiedInstallation(WinValPaths.Root, appExport, appProof);
         if (repairProof is not null) UninstallTree.RemoveVerifiedInstallation(WinValPaths.Backup, repairExport, repairProof);
-        RemoveIntegration();
+        RemoveIntegration(ownedShim);
         if (containerProof is not null && deleteContainer)
         {
             // Last destructive step: earlier failures always leave the encrypted container intact.
@@ -401,8 +539,15 @@ static string ExportFailure(Exception ex) => ex switch
     _ => ex.Message
 };
 
-static void RemoveIntegration()
+static void RemoveIntegration(UninstallTree.FileProof? ownedShim)
 {
+    if (ownedShim is not null)
+    {
+        try { UninstallTree.DeleteExactFile(WvShimPath(), ownedShim); }
+        catch (Exception ex) when (CopyGateException.IsExpected(ex))
+        { Console.WriteLine("wv.cmd changed or could not be verified for removal; it was kept."); }
+    }
+
     using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
         run?.DeleteValue(WinValPaths.RunValue, false);
 

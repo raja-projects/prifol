@@ -3,6 +3,9 @@ using System.Runtime.InteropServices;
 using WinVal.Shared;
 using WinVal.VaultOnly;
 
+// Full packaged Windows test: install as administrator, create and mount a vault, add a folder,
+// lock/unlock, uninstall from Settings, and verify the export and container choice. Then run this
+// supplementary opt-in native fixture on a snapshotted guest with its own marked disposable W:.
 if (args is ["--native-windows-vault-fixture"]) return NativeFixtures();
 if (args is ["--native-kill-after-rollback-publish", var fixtureSource, var fixtureOperation, var fixtureNonce])
     return NativeRollbackCrashChild(fixtureSource, fixtureOperation, fixtureNonce);
@@ -45,6 +48,7 @@ try
     CheckPartialRollback();
     CheckRealOrchestrationBothRefusals();
     CheckChangedCopyIntentArchive();
+    CheckInstallerHandoffContracts();
     return 0;
 }
 finally
@@ -214,6 +218,12 @@ static void CheckChangedCopyIntentArchive()
         string active = Directory.CreateDirectory(Path.Combine(temp, "active")).FullName;
         string stage = Directory.CreateDirectory(Path.Combine(active, "copy-stage")).FullName;
         File.WriteAllText(Path.Combine(stage, "a.txt"), "partial bytes");
+        string empty = "journal-" + Guid.NewGuid().ToString("N") + ".tmp";
+        string nonempty = "journal-" + Guid.NewGuid().ToString("N") + ".tmp";
+        File.WriteAllBytes(Path.Combine(active, "writer.lock"), []);
+        File.WriteAllBytes(Path.Combine(active, empty), []);
+        File.WriteAllText(Path.Combine(active, nonempty), "nonempty receipt bytes");
+        File.WriteAllBytes(Path.Combine(active, "movejournal.json"), []);
         string preserved = Path.Combine(temp, "retained-" + op.ToString("N"));
         string source = Directory.CreateDirectory(Path.Combine(temp, "source")).FullName;
         File.WriteAllText(Path.Combine(source, "a.txt"), "externally changed");
@@ -228,17 +238,55 @@ static void CheckChangedCopyIntentArchive()
             () =>
             {
                 Directory.Move(active, preserved);
+                foreach (string entry in Directory.EnumerateFiles(preserved))
+                    if (EncryptedFlatMoveJournal.CanPruneEmptyArchiveMetadata(Path.GetFileName(entry), new FileInfo(entry).Length))
+                        File.Delete(entry);
                 journal.State = null;
                 archives++;
             });
         if (archives != 1 || result != FolderMoveOutcome.SourceChangedAfterCopy ||
             Directory.Exists(active) || journal.Read() is not null ||
             File.ReadAllText(Path.Combine(source, "a.txt")) != "externally changed" ||
-            File.ReadAllText(Path.Combine(preserved, "copy-stage", "a.txt")) != "partial bytes")
+            File.ReadAllText(Path.Combine(preserved, "copy-stage", "a.txt")) != "partial bytes" ||
+            File.Exists(Path.Combine(preserved, "writer.lock")) || File.Exists(Path.Combine(preserved, empty)) ||
+            !File.Exists(Path.Combine(preserved, "movejournal.json")) ||
+            File.ReadAllText(Path.Combine(preserved, nonempty)) != "nonempty receipt bytes")
             throw new Exception("Changed CopyIntent must retire once, without deleting either set of bytes.");
         Console.WriteLine("PASS changed CopyIntent leaves its stage bytes discoverable outside active recovery.");
     }
     finally { Directory.Delete(temp, recursive: true); }
+}
+
+static void CheckInstallerHandoffContracts()
+{
+    string root = Directory.CreateTempSubdirectory("wv-setup-contract-").FullName;
+    try
+    {
+        string image = Path.Combine(root, "original.exe");
+        File.WriteAllBytes(image, [77, 90, 1, 2, 3, 4]); // Non-executable synthetic byte fixture.
+        string local = Directory.CreateDirectory(Path.Combine(root, "Local")).FullName;
+        string cli = Path.Combine(local, "WinVal", "wv.exe");
+        byte[] shim = System.Text.Encoding.UTF8.GetBytes(SetupSelfCopy.OwnedShimText);
+        if (!SetupSelfCopy.IsOwnedShim(shim, local, cli) ||
+            SetupSelfCopy.IsOwnedShim(shim, local, Path.Combine(local, "Foreign", "wv.exe")) ||
+            SetupSelfCopy.IsOwnedShim(System.Text.Encoding.UTF8.GetBytes("rem " + SetupSelfCopy.OwnedShimText), local, cli) ||
+            SetupSelfCopy.IsOwnedShim(System.Text.Encoding.UTF8.GetBytes(SetupSelfCopy.OwnedShimText + "echo foreign"), local, cli))
+            throw new Exception("The owned command shim was not distinguished from unowned content.");
+        string work = SetupSelfCopy.NewTempPath(root);
+        if (!SetupSelfCopy.IsExactTempImage(work, root) ||
+            SetupSelfCopy.IsExactTempImage(work, local) || SetupSelfCopy.IsExactTempImage(work + ".bak", root) ||
+            SetupSelfCopy.IsExactTempImage(Path.Combine(root, "WinVal-Uninstall-" + new string('0', 32) + ".exe"), root))
+            throw new Exception("The temp-uninstall identity did not reject other paths.");
+        var proof = SetupSelfCopy.CopyCreateNew(image, work);
+        if (proof.Bytes != 6 || proof != SetupSelfCopy.ReadImage(image) || proof != SetupSelfCopy.ReadImage(work))
+            throw new Exception("The self-copy did not retain exact length and SHA-256.");
+        try { SetupSelfCopy.CopyCreateNew(image, work); throw new Exception("The copy overwrote an existing temp image."); }
+        catch (IOException) { }
+        if (SetupSelfCopy.ReadImage(work) != proof)
+            throw new Exception("A refused overwrite changed the fixture image.");
+        Console.WriteLine("PASS exact setup self-copy length/SHA, no overwrite, strict self-temp identity, and owned-shim matching.");
+    }
+    finally { Directory.Delete(root, recursive: true); }
 }
 
 static void CheckNestedRoundTrip()
@@ -460,6 +508,8 @@ static int NativeFixtures()
         var changedOp = Guid.NewGuid();
         string retainedArchive = EncryptedFlatMoveJournal.RetainedArchivePath(drive, changedOp);
         inVault.Add(retainedArchive);
+        string emptyTempReceipt = "journal-" + Guid.NewGuid().ToString("N") + ".tmp";
+        string nonemptyTempReceipt = "journal-" + Guid.NewGuid().ToString("N") + ".tmp";
         {
             using var journal = new EncryptedFlatMoveJournal(lease, changedSource, changedOp, existing: false);
             using var boundary = new WindowsFlatMoveBoundary(lease, changedSource, journal.BeginStaging, changedOp);
@@ -467,6 +517,10 @@ static int NativeFixtures()
             journal.Flush(new(1, changedOp, FolderMovePhase.CopyIntent, proven, null, 0, false));
             string data = Directory.CreateDirectory(Path.Combine(journal.BeginStaging(), "data")).FullName;
             File.WriteAllText(Path.Combine(data, "seed.txt"), "partial native bytes");
+            string activeDirectory = Path.GetDirectoryName(data) is string stage ? Path.GetDirectoryName(stage)! :
+                throw new Exception("The stage had no verified parent.");
+            File.WriteAllBytes(Path.Combine(activeDirectory, emptyTempReceipt), []);
+            File.WriteAllText(Path.Combine(activeDirectory, nonemptyTempReceipt), "native nonempty receipt");
         }
         File.WriteAllText(Path.Combine(changedSource, "seed.txt"), "externally changed");
         {
@@ -482,6 +536,9 @@ static int NativeFixtures()
         if (File.ReadAllText(Path.Combine(changedSource, "seed.txt")) != "externally changed" ||
             File.ReadAllText(Path.Combine(retainedArchive, "copy-stage", "data", "seed.txt")) != "partial native bytes" ||
             !File.Exists(Path.Combine(retainedArchive, "movejournal.json")) ||
+            File.Exists(Path.Combine(retainedArchive, "writer.lock")) ||
+            File.Exists(Path.Combine(retainedArchive, emptyTempReceipt)) ||
+            File.ReadAllText(Path.Combine(retainedArchive, nonemptyTempReceipt)) != "native nonempty receipt" ||
             EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(p => Path.GetFileName(p) == changedOp.ToString("N")))
             throw new Exception("The native archive did not retain the exact stage and retire active recovery.");
         var expandedArchive = Path.Combine(workspace, "archive-export");
@@ -632,6 +689,9 @@ static void RunRollbackCrashChild(string source, Guid operation, string workspac
 
 static int NativeRollbackCrashChild(string source, string opName, string nonce)
 {
+    // Bound tuple: the marked small W: VeraCrypt volume; fresh wv-native temp parent and
+    // its nonce; this exact Rollback-* source, operation, two files, and partial-retirement receipt.
+    // This proves an abrupt process termination after publication, not a power-loss model.
     const string drive = @"W:\";
     const string marker = @"W:\.WinVal-Disposable-Test-Only";
     if (!OperatingSystem.IsWindows() || !File.Exists(marker) ||

@@ -169,7 +169,30 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         var actual = FileInformation(archive);
         if (actual.Volume != expected.Volume || actual.IndexHigh != expected.IndexHigh || actual.IndexLow != expected.IndexLow)
             throw new IOException("The encrypted archive identity could not be reverified.");
+
+        // The archive is now durable and independently bound. Removing redundant
+        // zero-byte metadata here is best-effort; no payload or nonempty file is erased.
+        try
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(target))
+            {
+                if (!CanPruneEmptyArchiveMetadata(Path.GetFileName(entry), 0)) continue;
+                try
+                {
+                    using var file = OpenBound(_mount, entry, directory: false, access: 0x10080, share: 0);
+                    var info = FileInformation(file);
+                    if (CanPruneEmptyArchiveMetadata(Path.GetFileName(entry),
+                        (long)(((ulong)info.SizeHigh << 32) | info.SizeLow)))
+                        MarkForRemoval(_mount, file);
+                }
+                catch (Exception ex) when (CopyGateException.IsExpected(ex)) { }
+            }
+        }
+        catch (Exception ex) when (CopyGateException.IsExpected(ex)) { }
     }
+
+    public static bool CanPruneEmptyArchiveMetadata(string? name, long length) =>
+        length == 0 && IsUnstartedShellEntry(name);
 
     private void ClearStaging(bool onlyEmptyPayload = false)
     {
