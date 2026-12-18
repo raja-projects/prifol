@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -42,6 +43,47 @@ public static class SetupSelfCopy
         RequireOrdinary(path);
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Hash(input);
+    }
+
+    // Hash the native handle we actually keep open. Denying both write and delete sharing
+    // pins this exact ordinary image from readback through the caller's Process.Start.
+    public static IDisposable HoldVerifiedLaunchImage(string path, ImageProof expected)
+    {
+        RequireOrdinary(path);
+        FileStream locked;
+        if (OperatingSystem.IsWindows())
+        {
+            var h = CreateFileW(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                h.Dispose();
+                throw new Win32Exception(error);
+            }
+            try
+            {
+                if (!GetFileInformationByHandle(h, out var info))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if ((info.Attributes & (0x10u | 0x40u | 0x400u)) != 0 || info.Links != 1)
+                    throw new IOException("The launch image is redirected, multiply linked, or not a regular file.");
+                var native = new StringBuilder(1024);
+                uint size = GetFinalPathNameByHandleW(h, native, 1024, 8);
+                string name = native.ToString();
+                if (size is 0 or >= 1024 || !name.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                    !string.Equals(name[4..], path, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("The held launch image is not the exact private temp path.");
+                locked = new FileStream(h, FileAccess.Read);
+            }
+            catch { h.Dispose(); throw; }
+        }
+        else locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (Hash(locked) != expected)
+                throw new IOException("The held launch image did not match the verified length and SHA-256.");
+            return locked;
+        }
+        catch { locked.Dispose(); throw; }
     }
 
     public static ImageProof CopyCreateNew(string source, string destination)
@@ -153,6 +195,22 @@ public static class SetupSelfCopy
             if ((d.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
                 throw new IOException("A setup directory is redirected or not local.");
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeInfo
+    {
+        public uint Attributes, CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, ModifiedLow, ModifiedHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+        uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle h, out NativeInfo info);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder name, uint length, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

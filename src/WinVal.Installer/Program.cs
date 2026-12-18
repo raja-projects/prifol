@@ -278,6 +278,7 @@ static int DispatchUninstall(string[] arguments)
             start.ArgumentList.Add("--uninstall");
             start.ArgumentList.Add("--from-temp");
             start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            using var heldImage = SetupSelfCopy.HoldVerifiedLaunchImage(copy, proof);
             using var handoff = Process.Start(start) ?? throw new IOException("The verified uninstall copy could not start.");
             return 0; // Release the image handle inside the install root.
         }

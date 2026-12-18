@@ -284,7 +284,32 @@ static void CheckInstallerHandoffContracts()
         catch (IOException) { }
         if (SetupSelfCopy.ReadImage(work) != proof)
             throw new Exception("A refused overwrite changed the fixture image.");
-        Console.WriteLine("PASS exact setup self-copy length/SHA, no overwrite, strict self-temp identity, and owned-shim matching.");
+        using (SetupSelfCopy.HoldVerifiedLaunchImage(work, proof))
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using var bad = new FileStream(work, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    throw new Exception("A write handle replaced the held launch image.");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                try
+                {
+                    File.Move(work, work + ".replacement");
+                    throw new Exception("A rename replaced the held launch image.");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        File.WriteAllBytes(work, [77, 90, 1, 2, 3, 0]);
+        try
+        {
+            using var unverified = SetupSelfCopy.HoldVerifiedLaunchImage(work, proof);
+            throw new Exception("A same-length replacement passed held launch image verification.");
+        }
+        catch (IOException) { }
+        Console.WriteLine("PASS exact setup self-copy length/SHA, held launch image, no overwrite, strict self-temp identity, and owned-shim matching.");
     }
     finally { Directory.Delete(root, recursive: true); }
 }
