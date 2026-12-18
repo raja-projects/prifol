@@ -1,3 +1,4 @@
+using WinVal.VaultOnly;
 using System.Security.Cryptography;
 
 namespace WinVal.Shared;
@@ -11,8 +12,11 @@ public static class VerifiedFolderCopy
     private const int BufferSize = 128 * 1024;
 
     public static string Copy(string source, string destination, IProgress<string>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action? targetValidation = null)
     {
+        CopyStage stageCode = CopyStage.CopyStageSetup;
+        try
+        {
         if (!Path.IsPathFullyQualified(source) || !Path.IsPathFullyQualified(destination))
             throw new IOException("Choose absolute source and destination paths.");
         source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
@@ -23,6 +27,7 @@ public static class VerifiedFolderCopy
         if (Directory.Exists(destination) || File.Exists(destination))
             throw new IOException("The destination already exists. Nothing was overwritten.");
         CheckAncestors(source);
+        targetValidation?.Invoke();
         CheckAncestors(parent);
 
         Entry[] entries = Scan(source, cancellationToken);
@@ -43,6 +48,7 @@ public static class VerifiedFolderCopy
         }
         Directory.CreateDirectory(payload);
 
+        stageCode = CopyStage.CopyTransfer;
         var expected = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
@@ -70,6 +76,7 @@ public static class VerifiedFolderCopy
             Directory.SetLastWriteTimeUtc(Path.Combine(payload, entry.RelativePath), entry.ModifiedUtc);
         Directory.SetLastWriteTimeUtc(payload, Directory.GetLastWriteTimeUtc(source));
 
+        stageCode = CopyStage.StageVerification;
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during the copy.");
         Entry[] staged = Scan(payload, cancellationToken);
@@ -93,13 +100,19 @@ public static class VerifiedFolderCopy
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during verification.");
 
+        stageCode = CopyStage.CopyPromotion;
+        targetValidation?.Invoke();
         CheckAncestors(parent);
         NoLinks(payload);
         cancellationToken.ThrowIfCancellationRequested();
         Directory.Move(payload, destination); // A rename beside the final target; does not overwrite it.
+        stageCode = CopyStage.CopyPromotion;
         try { File.Delete(marker); Directory.Delete(stage); } catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         return destination;
+        }
+        catch (CopyGateException) { throw; }
+        catch (Exception e) when (CopyGateException.IsExpected(e)) { throw new CopyGateException(stageCode); }
     }
 
     private static bool Within(string ancestor, string candidate) =>
@@ -165,3 +178,5 @@ public static class VerifiedFolderCopy
         return hash.GetHashAndReset();
     }
 }
+
+

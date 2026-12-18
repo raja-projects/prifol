@@ -1,21 +1,32 @@
-name: Prifol review safety checks
+name: build
+
+# Green means the consolidated solution compiled, the synthetic tests passed,
+# and WinVal-Setup.exe was packaged and uploaded.
+# The wv smoke step proves only the installed command shim and the launch path.
+# A hosted runner cannot reliably install the VeraCrypt driver and cannot reboot,
+# so this workflow does not prove mounting, locking, or unlocking a vault.
+# Those checks still have to run on a clean Windows 10 or Windows 11 VM.
 
 on:
   push:
     branches:
-      - review/prifol-v1-1-safety
+      - main
+      - review/**
+      - cursor/**
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: prifol-review-safety-${{ github.ref }}
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  compile-and-synthetic-tests:
+  windows:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
@@ -26,28 +37,123 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '8.0.x'
-      - name: Compile existing projects (no executable installer packaging)
+
+      - name: Build
         shell: pwsh
-        run: |
-          $projects = @(
-            'src/WinVal.App/WinVal.App.csproj',
-            'src/WinVal.Cli/WinVal.Cli.csproj',
-            'src/WinVal.Service/WinVal.Service.csproj',
-            'src/WinVal.Installer/WinVal.Installer.csproj'
-          )
-          foreach ($project in $projects) {
-            dotnet build $project --configuration Release --nologo '-p:UseAppHost=false' '-p:ApplicationIcon='
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Run synthetic file and lock-state tests only
+        run: dotnet build WinVal.sln --configuration Release --nologo
+
+      - name: Synthetic tests
         shell: pwsh
         run: |
           $projects = @(
             'tests/VerifiedFolderCopy.Tests/VerifiedFolderCopy.Tests.csproj',
             'tests/VaultClose.Tests/VaultClose.Tests.csproj',
-            'tests/VaultManifest.Tests/VaultManifest.Tests.csproj'
+            'tests/VaultManifest.Tests/VaultManifest.Tests.csproj',
+            'tests/WinVal.Policy.Tests/WinVal.Policy.Tests.csproj'
           )
           foreach ($project in $projects) {
-            dotnet run --project $project --configuration Release
+            dotnet run --project $project --configuration Release --no-build
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Publish app, launcher, and installer
+        shell: pwsh
+        run: |
+          $common = @("-c","Release","-r","win-x64","--self-contained","true",
+                      "-p:PublishSingleFile=true","-p:IncludeNativeLibrariesForSelfExtract=true",
+                      "-p:EnableCompressionInSingleFile=true","-p:DebugType=none")
+          foreach ($p in @("src\WinVal.App\WinVal.App.csproj",
+                           "src\WinVal.Cli\WinVal.Cli.csproj",
+                           "src\WinVal.Installer\WinVal.Installer.csproj")) {
+            dotnet publish $p @common
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: App self-test (directory layout only, no vault mount)
+        shell: pwsh
+        run: |
+          # Creates local directories only. Does not install a driver or mount a vault.
+          $exe = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish\WinVal.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - name: Download engine MSI into the installer package
+        shell: pwsh
+        run: |
+          # Puts engine.msi beside the setup program so a later real install can use it.
+          # This download does not install the VeraCrypt driver and does not prove a mount.
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $urls = @(
+            "https://github.com/veracrypt/VeraCrypt/releases/download/VeraCrypt_1.26.31/VeraCrypt_Setup_x64_1.26.31.msi",
+            "https://launchpad.net/veracrypt/trunk/1.26.24/+download/VeraCrypt_Setup_x64_1.26.24.msi"
+          )
+          foreach ($u in $urls) {
+            Write-Host "trying $u"
+            Remove-Item dist\engine.msi -ErrorAction SilentlyContinue
+            curl.exe -L --retry 3 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" -o dist\engine.msi $u
+            if (Test-Path dist\engine.msi) {
+              $len = (Get-Item dist\engine.msi).Length
+              Write-Host "size $len"
+              if ($len -gt 10000000) { Write-Host "ok"; exit 0 }
+            }
+          }
+          exit 1
+
+      - name: Stage installer layout
+        shell: pwsh
+        run: |
+          $app = ".\src\WinVal.App\bin\Release\net8.0-windows\win-x64\publish"
+          $cli = ".\src\WinVal.Cli\bin\Release\net8.0-windows\win-x64\publish"
+          $ins = ".\src\WinVal.Installer\bin\Release\net8.0-windows\win-x64\publish"
+          New-Item -ItemType Directory -Force dist\payload | Out-Null
+          Copy-Item "$app\WinVal.exe" dist\payload\
+          Copy-Item "$cli\wv.exe" dist\payload\
+          Copy-Item "$ins\WinVal.Setup.exe" dist\WinVal.Setup.exe
+          Copy-Item "GETTING-STARTED.txt" dist\
+          Copy-Item "USAGE.md" dist\
+
+      - name: Package installer
+        shell: pwsh
+        run: |
+          $cfg = ";!@Install@!UTF-8!`r`nTitle=`"WinVal Setup`"`r`nRunProgram=`"WinVal.Setup.exe`"`r`n;!@InstallEnd@!`r`n"
+          $enc = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText("$PWD\dist\config.txt", $cfg, $enc)
+          & "C:\Program Files\7-Zip\7z.exe" a -mx=9 -sfx"C:\Program Files\7-Zip\7z.sfx" WinVal-Setup.exe ".\dist\*"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $length = (Get-Item WinVal-Setup.exe).Length
+          Write-Host "packaged $length"
+          if ($length -lt 1000000) { exit 1 }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winval-installer
+          path: WinVal-Setup.exe
+          if-no-files-found: error
+
+      - name: Smoke wv shim and launch path only (no vault mount)
+        shell: pwsh
+        run: |
+          # Proves a fresh install created the wv shim and that `wv` can start WinVal.
+          # Setup may attempt the engine MSI. This step does not check that attempt.
+          # A hosted runner's VeraCrypt driver install is unreliable and cannot reboot.
+          # Mounting, locking, and unlocking remain clean Windows 10 and Windows 11 VM tests.
+          Write-Host "wv shim and launch path only. No vault mount is attempted or verified."
+          & "$PWD\dist\WinVal.Setup.exe"
+          if ($LASTEXITCODE -ne 0) { Write-Host "Setup exit $LASTEXITCODE"; exit $LASTEXITCODE }
+
+          $installed = Join-Path $env:LOCALAPPDATA "WinVal\wv.exe"
+          $shim = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\wv.cmd"
+          if (-not (Test-Path $installed)) { Write-Host "Installed wv.exe missing"; exit 1 }
+          if (-not (Test-Path $shim)) { Write-Host "wv.cmd shim missing"; exit 1 }
+
+          $windowsApps = Split-Path $shim
+          $env:Path = "$windowsApps;$env:Path"
+
+          & $installed status
+          if ($LASTEXITCODE -ne 0) { Write-Host "wv.exe status exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          cmd /c "wv.cmd status"
+          if ($LASTEXITCODE -ne 0) { Write-Host "wv.cmd status exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          # Launch path only: wv starts the panel process and returns. It does not mount.
+          cmd /c "wv"
+          if ($LASTEXITCODE -ne 0) { Write-Host "wv launch exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          Write-Host "wv shim and launch path succeeded. Vault mount was not tested."

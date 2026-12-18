@@ -4,8 +4,6 @@ public static class WinValPaths
 {
     public const string Product = "WinVal";
     public const string Company = "WinVal Labs";
-    public const string ServiceName = "WinValSvc";
-    public const string ServiceDisplay = "WinVal Protection Service";
     public const string RunValue = "WinVal";
 
     public static string Root => Path.Combine(
@@ -14,10 +12,9 @@ public static class WinValPaths
     public static string Backup => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), Product);
 
-    public static string AppExe     => Path.Combine(Root, "WinVal.exe");
-    public static string CliExe     => Path.Combine(Root, "wv.exe");
-    public static string ServiceExe => Path.Combine(Root, "WinValSvc.exe");
-    public static string StoreDir   => Path.Combine(Root, "store");
+    public static string AppExe   => Path.Combine(Root, "WinVal.exe");
+    public static string CliExe   => Path.Combine(Root, "wv.exe");
+    public static string StoreDir => Path.Combine(Root, "store");
     public static string BrowserDir => Path.Combine(Root, "browse");
     public static string LogsDir    => Path.Combine(Root, "logs");
     public static string StopFlag   => Path.Combine(Root, "stopped.flag");
