@@ -1,7 +1,11 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using WinVal.Shared;
 using WinVal.VaultOnly;
 
 if (args is ["--native-windows-vault-fixture"]) return NativeFixtures();
+if (args is ["--native-kill-after-rollback-publish", var fixtureSource, var fixtureOperation, var fixtureNonce])
+    return NativeRollbackCrashChild(fixtureSource, fixtureOperation, fixtureNonce);
 
 // Proves the restored native boundary and journal are linked, and that a vault which is
 // not confirmed open is refused before any move. This does not move a folder into a
@@ -333,15 +337,6 @@ static int NativeFixtures()
         File.WriteAllText(Path.Combine(source, "seed.txt"), "Native dummy file");
         return source;
     }
-    static bool HasSimulatedTerminalStop(Exception? ex)
-    {
-        while (ex is not null)
-        {
-            if (ex.Message == "Simulated stop after the rollback was published.") return true;
-            ex = ex.InnerException;
-        }
-        return false;
-    }
     try
     {
         string journalRoot = Directory.CreateDirectory(Path.Combine(drive, "WinVal-Move-Journal")).FullName;
@@ -545,22 +540,11 @@ static int NativeFixtures()
                 throw new Exception("The interrupted attempt was not durably associated with its exact stage.");
             if (leaveUnknownData) preservedOlder = fault.CreatedPath; else safelyPruned = fault.CreatedPath;
         }
+        RunRollbackCrashChild(rollbackSource, rollbackOp, workspace);
         {
             using var journal = new EncryptedFlatMoveJournal(lease, rollbackSource, rollbackOp, existing: true);
-            using var boundary = new WindowsFlatMoveBoundary(lease, rollbackSource, journal.BeginStaging, rollbackOp);
-            try
-            {
-                // This is the actual MainForm path: the forward check first refuses the changed
-                // vault copy. The rollback may still use b.txt, the only file actually retired.
-                MoveRunOrchestrator.Run(boundary, boundary, new FailTerminalJournal(journal), rollbackOp, existing: true,
-                    () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
-                    () => throw new Exception("Partial retirement must not use refusal-only cleanup."),
-                    () => boundary.CompleteVerifiedRollback(journal), journal.ArchiveChangedCopyIntent);
-                throw new Exception("The expected publication/receipt cut was not simulated.");
-            }
-            catch (IOException ex) when (HasSimulatedTerminalStop(ex)) { }
             if (journal.Read()?.Phase != FolderMovePhase.RollbackProved || !VaultManifest.Verify(rollbackSource, rollbackExpected))
-                throw new Exception("A post-publish cut lost exact original data or durable evidence.");
+                throw new Exception("A terminated post-publish process lost exact original data or durable evidence.");
         }
         {
             using var journal = new EncryptedFlatMoveJournal(lease, rollbackSource, rollbackOp, existing: true);
@@ -612,6 +596,79 @@ static int NativeFixtures()
         foreach (string path in inVault) if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
         if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
     }
+}
+
+static void RunRollbackCrashChild(string source, Guid operation, string workspace)
+{
+    string nonce = Guid.NewGuid().ToString("N");
+    string token = Path.Combine(workspace, ".winval-native-rollback-crash-fixture");
+    using (var tokenFile = new FileStream(token, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+    {
+        tokenFile.Write(System.Text.Encoding.UTF8.GetBytes(nonce));
+        tokenFile.Flush(true);
+    }
+    string host = Environment.ProcessPath ?? throw new IOException("The native fixture executable path was not available.");
+    var start = new ProcessStartInfo(host)
+    {
+        RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
+    };
+    if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        start.ArgumentList.Add(typeof(KillTerminalJournal).Assembly.Location);
+    foreach (string arg in new[] { "--native-kill-after-rollback-publish", source, operation.ToString("N"), nonce })
+        start.ArgumentList.Add(arg);
+    using var child = Process.Start(start) ?? throw new IOException("The exact disposable rollback child did not start.");
+    var output = child.StandardOutput.ReadToEndAsync();
+    var errors = child.StandardError.ReadToEndAsync();
+    if (!child.WaitForExit(60_000))
+    {
+        child.Kill(entireProcessTree: false);
+        child.WaitForExit();
+        throw new IOException("The disposable test child did not reach its expected cut within 60 seconds.");
+    }
+    if (child.ExitCode != KillTerminalJournal.ExpectedExitCode || !output.GetAwaiter().GetResult().Split('\n').Any(line => line.TrimEnd('\r') == "READY-TO-KILL:" + nonce))
+        throw new IOException("The child process did not verify and reach the intended crash cut: " + errors.GetAwaiter().GetResult());
+    File.Delete(token);
+}
+
+static int NativeRollbackCrashChild(string source, string opName, string nonce)
+{
+    const string drive = @"W:\";
+    const string marker = @"W:\.WinVal-Disposable-Test-Only";
+    if (!OperatingSystem.IsWindows() || !File.Exists(marker) ||
+        File.ReadAllText(marker).Trim() != "WINVAL DISPOSABLE TEST VOLUME" ||
+        !Guid.TryParseExact(opName, "N", out var op) || op == Guid.Empty ||
+        !Guid.TryParseExact(nonce, "N", out var challenge) || challenge == Guid.Empty)
+        throw new IOException("The process-cut child is only for the exact opted-in disposable fixture.");
+    if (new DriveInfo(drive).TotalSize > 256L * 1024 * 1024)
+        throw new IOException("The opted-in disposable fixture volume must not exceed 256 MiB.");
+    string full = Path.GetFullPath(source);
+    string workspace = Path.GetDirectoryName(full) ?? throw new IOException("The source fixture is not in a test workspace.");
+    if (!Path.GetFileName(full).StartsWith("Rollback-", StringComparison.Ordinal) ||
+        !Path.GetFileName(workspace).StartsWith("wv-native-", StringComparison.Ordinal) ||
+        !string.Equals(Path.GetDirectoryName(workspace), Path.TrimEndingDirectorySeparator(Path.GetTempPath()),
+            StringComparison.OrdinalIgnoreCase) || Path.Exists(full))
+        throw new IOException("The source is not the vacant slot in the fresh local test workspace.");
+    for (DirectoryInfo? d = new(workspace); d is not null; d = d.Parent)
+        if ((d.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("A disposable fixture parent is redirected.");
+    string token = Path.Combine(workspace, ".winval-native-rollback-crash-fixture");
+    if ((File.GetAttributes(token) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
+        File.ReadAllText(token) != nonce)
+        throw new IOException("The parent's exact fixture nonce could not be verified.");
+
+    using var lease = new MountedRootLease(() => new VaultObservation(VaultStatus.Unlocked, 'W'));
+    using var journal = new EncryptedFlatMoveJournal(lease, full, op, existing: true);
+    using var boundary = new WindowsFlatMoveBoundary(lease, full, journal.BeginStaging, op);
+    var state = journal.Read();
+    if (state?.Phase != FolderMovePhase.RollbackIntent || state.Rollback?.ForwardPhase != FolderMovePhase.Retiring ||
+        state.Rollback.MissingPrefix != 1 || state.Rollback.Stages.Length != 2 ||
+        !state.Original.Entries.Select(e => e.Name).SequenceEqual(new[] { "b.txt", "seed.txt" }))
+        throw new IOException("The exact two-file partial-retirement fixture did not match.");
+    MoveRunOrchestrator.Run(boundary, boundary, new KillTerminalJournal(journal, nonce), op, existing: true,
+        () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
+        () => throw new Exception("This child must never use refusal-only cleanup."),
+        () => throw new Exception("This child must stop before terminal cleanup."), journal.ArchiveChangedCopyIntent);
+    throw new Exception("The child returned without the expected process termination.");
 }
 
 sealed class UiRouteFixtureBoundary(string source, string quarantined, bool throws) : IFlatMoveBoundary, IVerifiedMoveRollbackBoundary
@@ -768,14 +825,33 @@ sealed class RollbackBoundary : IVerifiedMoveRollbackBoundary, IDisposable
     public void Dispose() => Directory.Delete(_workspace, recursive: true);
 }
 
-sealed class FailTerminalJournal(IFlatMoveJournal durable) : IFlatMoveJournal
+sealed class KillTerminalJournal(IFlatMoveJournal durable, string nonce) : IFlatMoveJournal
 {
+    public const int ExpectedExitCode = 71;
     public FolderMoveState? Read() => durable.Read();
     public void Flush(FolderMoveState state)
     {
-        if (state.Phase == FolderMovePhase.RolledBack) throw new IOException("Simulated stop after the rollback was published.");
+        if (state.Phase == FolderMovePhase.RolledBack)
+        {
+            if (durable.Read()?.Phase != FolderMovePhase.RollbackProved)
+                throw new IOException("The disposable child did not have the exact durable pre-terminal receipt.");
+            // The actual rollback orchestrator has published and independently reverified
+            // the original at this point. Terminate this process before terminal journal
+            // publication, without a managed catch/finally unwind.
+            Console.WriteLine("READY-TO-KILL:" + nonce);
+            Console.Out.Flush();
+            if (!TerminateProcess(GetCurrentProcess(), ExpectedExitCode))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            throw new Exception("The test child could not terminate itself.");
+        }
         durable.Flush(state);
     }
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 }
 
 sealed class InMemoryJournal : IFlatMoveJournal
