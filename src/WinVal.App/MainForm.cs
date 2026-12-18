@@ -246,7 +246,7 @@ public sealed class MainForm : Form
     {
         // Refusals known before the copy intent do not create a journal directory.
         EncryptedFlatMoveJournal? owned = null;
-        using var boundary = new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging());
+        using var boundary = new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging(), operation);
         if (!existing) _ = boundary.ReadExclusiveOrdinaryFlatSource();
         using var journal = new EncryptedFlatMoveJournal(lease, source, operation, existing);
         owned = journal;
@@ -256,18 +256,42 @@ public sealed class MainForm : Form
         {
             var outcome = new VerifiedFlatFolderMove(boundary, journal).Execute(operation, userConfirmed: true);
             if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered) journal.ClearResolved();
-            else CleanRefusedMove(boundary, journal, operation);
+            else
+            {
+                _ = RestoreIfUnretired(boundary, journal, operation);
+                CleanRefusedMove(boundary, journal, operation);
+            }
             return outcome;
         }
         catch (Exception ex) when (IsMoveRefusal(ex))
         {
-            try { CleanRefusedMove(boundary, journal, operation); }
+            bool restored;
+            try
+            {
+                restored = RestoreIfUnretired(boundary, journal, operation);
+                CleanRefusedMove(boundary, journal, operation);
+            }
             catch (Exception cleanup) when (IsMoveRefusal(cleanup))
             {
                 throw new IOException(ex.Message + " Move cleanup stopped safely: " + cleanup.Message, ex);
             }
+            if (restored)
+                throw new IOException("The original folder was restored unchanged. The vault copy was kept for review.", ex);
             throw;
         }
+    }
+
+    private static bool RestoreIfUnretired(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)
+    {
+        var state = journal.Read();
+        if (state?.Phase is not (FolderMovePhase.RenameIntent or FolderMovePhase.Quarantined or FolderMovePhase.Retiring or FolderMovePhase.FolderRetireIntent) ||
+            state.ConfirmedRetired != 0)
+            return false;
+        // The native boundary only restores an exact complete quarantine. If even one file
+        // was already retired, it leaves both recovery locations intact for an honest report.
+        if (!boundary.TryRestoreUnretired(state.Original, operation)) return false;
+        journal.Flush(state with { Phase = FolderMovePhase.RolledBack, PendingEntry = false });
+        return true;
     }
 
     private static void CleanRefusedMove(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)

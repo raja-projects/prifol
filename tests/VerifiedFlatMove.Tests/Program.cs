@@ -1,4 +1,7 @@
+using WinVal.Shared;
 using WinVal.VaultOnly;
+
+if (args is ["--native-windows-vault-fixture"]) return NativeFixtures();
 
 // Proves the restored native boundary and journal are linked, and that a vault which is
 // not confirmed open is refused before any move. This does not move a folder into a
@@ -34,6 +37,7 @@ try
     Console.WriteLine("PASS source folder still present. Native verified move was not executed.");
 
     CheckRecovery();
+    CheckNestedRoundTrip();
     return 0;
 }
 finally
@@ -83,6 +87,179 @@ static void CheckRecovery()
     Refuse(() => new VerifiedFlatFolderMove(first, journal).Execute(op, true));
     Assert(first.Original && first.Retired == 0, "Destination verification failure must preserve original.");
     Console.WriteLine("PASS queued move recovery, idempotent complete, and both-copy preservation on interrupted publication.");
+}
+
+static void CheckNestedRoundTrip()
+{
+    string workspace = Directory.CreateTempSubdirectory("winval-nested-synthetic-").FullName;
+    try
+    {
+        string source = Directory.CreateDirectory(Path.Combine(workspace, "original")).FullName;
+        string one = Directory.CreateDirectory(Path.Combine(source, "first", "middle", "தமிழ்")).FullName;
+        string two = Directory.CreateDirectory(Path.Combine(source, "second", "middle", "日本語")).FullName;
+        Directory.CreateDirectory(Path.Combine(source, "empty", "deeper"));
+        File.WriteAllText(Path.Combine(one, "same.txt"), "Branch one");
+        File.WriteAllText(Path.Combine(two, "same.txt"), "Branch two");
+        for (int i = 0; i < 200; i++)
+            File.WriteAllText(Path.Combine(i % 2 == 0 ? one : two, "文件-" + i + ".txt"), "sample bytes " + i);
+        var contents = VaultManifest.Capture(source);
+        string copy = Path.Combine(workspace, "copy");
+        VerifiedFolderCopy.Copy(source, copy);
+        if (contents.Length != 202 || !VaultManifest.Verify(source, contents) || !VaultManifest.Verify(copy, contents) ||
+            !Directory.Exists(Path.Combine(copy, "empty", "deeper")) ||
+            File.ReadAllText(Path.Combine(copy, "first", "middle", "தமிழ்", "same.txt")) != "Branch one" ||
+            File.ReadAllText(Path.Combine(copy, "second", "middle", "日本語", "same.txt")) != "Branch two")
+            throw new Exception("Unicode/recursive/202-file verification failed.");
+        string exported = Path.Combine(workspace, "export");
+        var receipt = UninstallTree.Export(copy, exported);
+        if (receipt.Files.Length != 202 || receipt.Bytes != contents.Sum(f => f.Size) || !VaultManifest.Verify(exported, contents) ||
+            !Directory.Exists(Path.Combine(exported, "empty", "deeper")))
+            throw new Exception("Nested mirrored uninstall export verification failed.");
+
+        string[] folders = Directory.GetDirectories(source, "*", SearchOption.AllDirectories);
+        ulong next = 100;
+        var nested = contents.Select(f => new MoveFileIdentity(f.RelativePath, next++, f.Size,
+            f.ModifiedUtc.UtcDateTime.Ticks, f.Sha256.ToUpperInvariant())).Concat(folders.Select(d =>
+            new MoveFileIdentity(Path.GetRelativePath(source, d).Replace(Path.DirectorySeparatorChar, '/'), next++,
+                0, 1, VerifiedFlatFolderMove.DirectoryDigest, Directory: true)));
+        var entries = VerifiedFlatFolderMove.OrderForRetirement(nested).ToArray();
+        var originalTree = new MoveTree(1, 11, entries);
+        var destinationTree = new MoveTree(2, 21, entries.Select(f => f with { FileId = f.FileId + 10_000 }).ToArray());
+        VerifiedFlatFolderMove.VerifyCopy(originalTree, destinationTree);
+        var bad = destinationTree with { Entries = destinationTree.Entries.Where(f => f.Name != "empty/deeper").ToArray() };
+        try { VerifiedFlatFolderMove.VerifyCopy(originalTree, bad); throw new Exception("Missing empty folder was accepted."); }
+        catch (IOException) { }
+        if (!entries.Take(202).All(f => !f.Directory) || entries.Last().Name.Contains('/'))
+            throw new Exception("File-first, child-first retirement order failed.");
+        foreach (string illegal in new[] { @"C:\QA\a:b", @"C:\QA\NUL.txt", @"C:\QA\COM¹.txt", @"\\server\share", @"W:\a\..\b",
+                     @"C:\QA\" + new string('a', 255) })
+        {
+            try { VerifiedFlatFolderMove.RequireLocalMovePath(illegal); throw new Exception("Unsafe path was accepted."); }
+            catch (IOException) { }
+        }
+        VerifiedFlatFolderMove.RequireLocalMovePath(@"C:\QA\தமிழ்\文.txt");
+        Console.WriteLine("PASS three levels, Unicode, 202 files, duplicate leaf names, empty folders, mirrored export, and unsafe path refusals.");
+    }
+    finally { Directory.Delete(workspace, recursive: true); }
+}
+
+static int NativeFixtures()
+{
+    // Explicitly opt in only inside the disposable Windows test guest with its own small VeraCrypt vault.
+    const string drive = @"W:\";
+    const string marker = @"W:\.WinVal-Disposable-Test-Only";
+    if (!OperatingSystem.IsWindows() || !File.Exists(marker) || File.ReadAllText(marker).Trim() != "WINVAL DISPOSABLE TEST VOLUME")
+        throw new IOException("This opt-in test needs the marked disposable Windows VeraCrypt volume at W:.");
+    using var lease = new MountedRootLease(() => new VaultObservation(VaultStatus.Unlocked, 'W'));
+    var info = new DriveInfo(drive);
+    if (info.TotalSize > 256L * 1024 * 1024 || info.AvailableFreeSpace < 8L * 1024 * 1024)
+        throw new IOException("Use a disposable W: vault of at most 256 MiB with at least 8 MiB free.");
+
+    string workspace = Directory.CreateTempSubdirectory("wv-native-").FullName;
+    string sameVolume = Path.Combine(drive, "WVSameVolume-" + Guid.NewGuid().ToString("N")[..8]);
+    var inVault = new List<string>();
+    void ExpectRefusal(string name, Func<string> prepare, Func<string, IDisposable?>? hold = null)
+    {
+        string source = prepare();
+        var before = VaultManifest.Capture(source);
+        string final = Path.Combine(drive, Path.GetFileName(source));
+        var op = Guid.NewGuid();
+        using (var barrier = hold?.Invoke(source))
+        {
+            try
+            {
+                using var boundary = new WindowsFlatMoveBoundary(lease, source, operation: op);
+                _ = boundary.ReadExclusiveOrdinaryFlatSource();
+                throw new Exception(name + " was unexpectedly accepted.");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+        }
+        if (!VaultManifest.Verify(source, before) ||
+            (!string.Equals(source, final, StringComparison.OrdinalIgnoreCase) && Directory.Exists(final)))
+            throw new Exception(name + " did not leave the original tree intact.");
+        Console.WriteLine("PASS actual W: " + name + " refusal kept count, byte total, and SHA-256.");
+    }
+    string Seed(string name)
+    {
+        string source = Directory.CreateDirectory(Path.Combine(workspace, name + "-" + Guid.NewGuid().ToString("N")[..8])).FullName;
+        File.WriteAllText(Path.Combine(source, "seed.txt"), "Native dummy file");
+        return source;
+    }
+    try
+    {
+        ExpectRefusal("held open", () => Seed("Held"), source =>
+            new FileStream(Path.Combine(source, "seed.txt"), FileMode.Open, FileAccess.Read, FileShare.None));
+        ExpectRefusal("absolute path over 260 characters", () =>
+        {
+            string source = Seed("Long");
+            string nested = Directory.CreateDirectory(Path.Combine(source, new string('a', 115), new string('b', 115))).FullName;
+            File.WriteAllText(Path.Combine(nested, "seed.txt"), "Native over-length dummy file");
+            if (Path.Combine(nested, "seed.txt").Length < 260) throw new Exception("Test path was too short.");
+            return source;
+        });
+        ExpectRefusal("container too small", () =>
+        {
+            string source = Seed("Capacity");
+            using var data = File.Create(Path.Combine(source, "capacity.bin"));
+            data.SetLength(info.AvailableFreeSpace + 1);
+            return source;
+        });
+        ExpectRefusal("same volume", () =>
+        {
+            Directory.CreateDirectory(sameVolume);
+            inVault.Add(sameVolume);
+            File.WriteAllText(Path.Combine(sameVolume, "seed.txt"), "Native same-volume dummy file");
+            return sameVolume;
+        });
+        string actual = Seed("Recursive");
+        var p1 = Directory.CreateDirectory(Path.Combine(actual, "first", "middle", "தமிழ்")).FullName;
+        var p2 = Directory.CreateDirectory(Path.Combine(actual, "second", "middle", "日本語")).FullName;
+        Directory.CreateDirectory(Path.Combine(actual, "empty", "deeper"));
+        File.WriteAllText(Path.Combine(p1, "same.txt"), "one");
+        File.WriteAllText(Path.Combine(p2, "same.txt"), "two");
+        for (int i = 0; i < 200; i++) File.WriteAllText(Path.Combine(i % 2 == 0 ? p1 : p2, "文件-" + i + ".txt"), "sample " + i);
+        var expected = VaultManifest.Capture(actual);
+        var operation = Guid.NewGuid();
+        string published = Path.Combine(drive, Path.GetFileName(actual));
+        var unrelatedStage = Path.Combine(drive, ".prifol-copy-not-this-test-" + operation.ToString("N"));
+        UninstallTree.CreateNewDirectory(unrelatedStage);
+        inVault.Add(unrelatedStage);
+        File.WriteAllText(Path.Combine(unrelatedStage, "keep.txt"), "Unrelated native dummy stage");
+        {
+            using var journal = new EncryptedFlatMoveJournal(lease, actual, operation, existing: false);
+            using var boundary = new WindowsFlatMoveBoundary(lease, actual, journal.BeginStaging, operation);
+            // Deliberately stop with a durable CopyIntent and an exact partial stage, as after a process kill.
+            var initial = boundary.ReadExclusiveOrdinaryFlatSource();
+            journal.Flush(new(1, operation, FolderMovePhase.CopyIntent, initial, null, 0, false));
+            string stage = journal.BeginStaging();
+            string nested = Directory.CreateDirectory(Path.Combine(stage, "data", "first", "middle", "தமிழ்")).FullName;
+            File.WriteAllText(Path.Combine(nested, "same.txt"), "partial");
+        }
+        {
+            using var journal = new EncryptedFlatMoveJournal(lease, actual, operation, existing: true);
+            using var boundary = new WindowsFlatMoveBoundary(lease, actual, journal.BeginStaging, operation);
+            journal.ClearStaging();
+            if (!VaultManifest.Verify(actual, expected) ||
+                File.ReadAllText(Path.Combine(unrelatedStage, "keep.txt")) != "Unrelated native dummy stage")
+                throw new Exception("Cleanup touched the source or an unrelated stage.");
+            if (new VerifiedFlatFolderMove(boundary, journal).Execute(operation, true) != FolderMoveOutcome.Recovered)
+                throw new Exception("The native nested move did not complete after recovery.");
+            journal.ClearResolved();
+        }
+        inVault.Add(published);
+        if (Directory.Exists(actual) || !VaultManifest.Verify(published, expected) ||
+            !Directory.Exists(Path.Combine(published, "empty", "deeper")) ||
+            EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(p => Path.GetFileName(p) == operation.ToString("N")))
+            throw new Exception("Native nested recovery, hash, empty folder, or journal cleanup failed.");
+        Console.WriteLine("PASS actual W: isolated failure cases plus nested move after reopening an interrupted operation.");
+        return 0;
+    }
+    finally
+    {
+        // Delete only paths this test created, on explicitly marked disposable media.
+        foreach (string path in inVault) if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+        if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+    }
 }
 
 sealed class InMemoryJournal : IFlatMoveJournal

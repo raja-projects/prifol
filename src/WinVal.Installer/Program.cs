@@ -212,6 +212,7 @@ static int Uninstall()
 
         stamp = Path.Combine(parent, "WinVal Export " + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8]);
         UninstallTree.CreateNewDirectory(stamp);
+        using var exportPin = UninstallTree.PinPrivateLocalFolder(stamp);
         string appExport = Path.Combine(stamp, "WinVal");
         string repairExport = Path.Combine(stamp, "Repair");
         string vaultExport = Path.Combine(stamp, "vault-files");
@@ -220,6 +221,7 @@ static int Uninstall()
         if (container.Length > 0)
         {
             UninstallTree.CreateNewDirectory(vaultExport);
+            using var manifestParent = UninstallTree.PinPrivateLocalFolder(vaultExport);
             vaultProof = ExportMountedContents(vaultFiles, code);
             VaultManifest.WriteAtomic(Path.Combine(vaultExport, "manifest.json"), vaultProof.Files);
             Console.WriteLine($"Verified {vaultProof.Files.Length} vault files, {vaultProof.Bytes} bytes, including any empty folders.");

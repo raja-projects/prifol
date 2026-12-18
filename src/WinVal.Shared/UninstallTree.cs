@@ -44,12 +44,14 @@ public static class UninstallTree
     {
         checkSource?.Invoke();
         string parent = Path.GetDirectoryName(destination) ?? throw new IOException("Choose a new export destination.");
-        RequirePrivateLocalParent(parent);
+        using var exportParent = PinPrivateLocalFolder(parent);
+        using var sourceRoot = OperatingSystem.IsWindows() ? PinParents(source) : null;
         if (VerifiedUninstallExport.LivesInsideInstallRoot(source, destination) ||
             VerifiedUninstallExport.LivesInsideInstallRoot(destination, source))
             throw new IOException("The export destination must be separate from the source.");
         var expected = Capture(source, exclude);
         CreateNewDirectory(destination);
+        using var exportRoot = PinPrivateLocalFolder(destination);
         foreach (string relative in expected.Directories)
             CreateNewDirectory(Path.Combine(destination, Local(relative)));
         foreach (var entry in expected.Files)
@@ -58,8 +60,9 @@ public static class UninstallTree
             RequirePrivateLocalParent(parent);
             string from = Path.Combine(source, Local(entry.RelativePath));
             string to = Path.Combine(destination, Local(entry.RelativePath));
+            using var fromParents = OperatingSystem.IsWindows() ? PinParents(Path.GetDirectoryName(from)!) : null;
+            using var toParents = PinPrivateLocalFolder(Path.GetDirectoryName(to)!);
             CheckParents(Path.GetDirectoryName(from)!);
-            CheckParents(Path.GetDirectoryName(to)!);
             CheckRegular(from);
             using (var input = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var output = new FileStream(to, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -78,7 +81,7 @@ public static class UninstallTree
 
     public static void VerifyExport(string destination, TreeProof expected)
     {
-        RequirePrivateLocalParent(Path.GetDirectoryName(destination)!);
+        using var hold = PinPrivateLocalFolder(destination);
         RequireMatch(expected, Capture(destination));
     }
 
@@ -88,13 +91,16 @@ public static class UninstallTree
     public static void RemoveVerifiedInstallation(string source, string verifiedDestination, TreeProof expected)
     {
         VerifySource(source, expected);
+        using var hold = PinPrivateLocalFolder(verifiedDestination);
         VerifyExport(verifiedDestination, expected);
         // Never recursively remove unknown paths; a late additional entry prevents directory removal.
         foreach (var e in expected.Files)
         {
             var proof = new FileProof(e.Size, e.ModifiedUtc.UtcDateTime.Ticks, e.Sha256);
             string relative = Local(e.RelativePath);
-            if (ReadFile(Path.Combine(verifiedDestination, relative)) != proof)
+            string target = Path.Combine(verifiedDestination, relative);
+            using var targetParents = PinPrivateLocalFolder(Path.GetDirectoryName(target)!);
+            if (ReadFile(target) != proof)
                 throw new IOException("The exported file changed before removal. Remaining originals were retained.");
             DeleteExactFile(Path.Combine(source, relative), proof);
         }
@@ -163,9 +169,24 @@ public static class UninstallTree
         Disposition(handle);
     }
 
+    public static IDisposable? PinPrivateLocalFolder(string path)
+    {
+        RequirePrivateLocalParent(path);
+        if (!OperatingSystem.IsWindows()) return null;
+        var hold = PinParents(path);
+        try
+        {
+            RequirePrivateLocalParent(path);
+            return hold;
+        }
+        catch { hold.Dispose(); throw; }
+    }
+
     public static void CreateNewDirectory(string path)
     {
-        CheckParents(Path.GetDirectoryName(path)!);
+        RequireLength(path);
+        string parent = Path.GetDirectoryName(path)!;
+        using var hold = PinPrivateLocalFolder(parent);
         if (OperatingSystem.IsWindows())
         {
             if (!CreateDirectoryW(path, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -229,6 +250,7 @@ public static class UninstallTree
 
     private static void CheckParents(string path)
     {
+        RequireLength(path);
         for (DirectoryInfo? dir = new(path); dir is not null; dir = dir.Parent)
             if ((File.GetAttributes(dir.FullName) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
                 throw new IOException("A required folder is missing or redirected.");
@@ -236,6 +258,7 @@ public static class UninstallTree
 
     private static void CheckRegular(string path)
     {
+        RequireLength(path);
         if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
             throw new IOException("An exact ordinary file is required.");
         CheckStreams(path, false);
@@ -264,8 +287,15 @@ public static class UninstallTree
             throw new IOException("Files or folders with additional data streams were not removed.");
     }
 
+    private static void RequireLength(string path)
+    {
+        if (OperatingSystem.IsWindows() && path.Length >= 260)
+            throw new IOException("Choose a Windows path under 260 characters.");
+    }
+
     private static SafeFileHandle Open(string path, uint access, uint share, bool directory)
     {
+        RequireLength(path);
         var h = CreateFileW(path, access, share, IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
         try
         {

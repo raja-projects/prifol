@@ -1,8 +1,8 @@
 namespace WinVal.VaultOnly;
 
-public enum FolderMovePhase { CopyIntent, CopyProved, RenameIntent, Quarantined, Retiring, FolderRetireIntent, Complete }
+public enum FolderMovePhase { CopyIntent, CopyProved, RenameIntent, Quarantined, Retiring, FolderRetireIntent, Complete, RolledBack }
 
-public sealed record MoveFileIdentity(string Name, ulong FileId, long Size, long ModifiedUtcTicks, string Sha256);
+public sealed record MoveFileIdentity(string Name, ulong FileId, long Size, long ModifiedUtcTicks, string Sha256, bool Directory = false);
 public sealed record MoveTree(uint VolumeSerial, ulong FolderId, MoveFileIdentity[] Entries);
 public sealed record FolderMoveState(int Version, Guid Operation, FolderMovePhase Phase,
     MoveTree Original, MoveTree? Destination, int ConfirmedRetired, bool PendingEntry);
@@ -32,7 +32,7 @@ public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired }
 
 public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMoveJournal journal)
 {
-    public const int MaxEntries = 64;
+    public const string DirectoryDigest = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
     public FolderMoveOutcome Execute(Guid operation, bool userConfirmed)
     {
         if (!userConfirmed || operation == Guid.Empty) throw new InvalidOperationException("Explicit move confirmation is required.");
@@ -47,6 +47,7 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
         }
         if (state.Version != 1 || state.Operation != operation || !Enum.IsDefined(state.Phase))
             return FolderMoveOutcome.ReviewRequired;
+        if (state.Phase == FolderMovePhase.RolledBack) return FolderMoveOutcome.ReviewRequired;
         if (state.Phase == FolderMovePhase.CopyIntent)
         {
             // A destination not yet proved by the journal is never adopted automatically.
@@ -146,12 +147,14 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
     {
         ValidateTree(original); ValidateTree(destination);
         if (original.VolumeSerial == destination.VolumeSerial ||
-            original.Entries.Length != destination.Entries.Length)
+            original.Entries.Length != destination.Entries.Length ||
+            original.Entries.Count(f => !f.Directory) != destination.Entries.Count(f => !f.Directory) ||
+            original.Entries.Sum(f => f.Size) != destination.Entries.Sum(f => f.Size))
             throw new IOException("Separate volumes/complete file list not confirmed.");
         for (int i = 0; i < original.Entries.Length; i++)
         {
             var a = original.Entries[i]; var b = destination.Entries[i];
-            if (a.Name != b.Name || a.Size != b.Size || a.ModifiedUtcTicks != b.ModifiedUtcTicks ||
+            if (a.Name != b.Name || a.Directory != b.Directory || a.Size != b.Size || a.ModifiedUtcTicks != b.ModifiedUtcTicks ||
                 !string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal))
                 throw new IOException("Exact file name, timestamp, size and SHA-256 did not match.");
         }
@@ -159,29 +162,59 @@ public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMove
 
     public static void ValidateTree(MoveTree tree)
     {
-        if (tree.VolumeSerial == 0 || tree.FolderId == 0 || tree.Entries.Length is < 1 or > MaxEntries)
-            throw new IOException("Tree identity or eligible file count was not established.");
-        if (tree.Entries.Select(e => e.FileId).Distinct().Count() != tree.Entries.Length ||
+        if (tree.VolumeSerial == 0 || tree.FolderId == 0 || tree.Entries is null)
+            throw new IOException("The selected folder's identity could not be established.");
+        if (tree.Entries.Any(e => e is null || !IsRelativeName(e.Name)) ||
+            tree.Entries.Select(e => e.FileId).Append(tree.FolderId).Distinct().Count() != tree.Entries.Length + 1 ||
             tree.Entries.Select(e => e.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != tree.Entries.Length ||
-            !tree.Entries.Select(e => e.Name).SequenceEqual(tree.Entries.Select(e => e.Name).Order(StringComparer.Ordinal)))
-            throw new IOException("Entries were not ordinary, unique and in exact canonical order.");
+            !tree.Entries.SequenceEqual(OrderForRetirement(tree.Entries)))
+            throw new IOException("Entries were not unique and in the required verification order.");
+        var directories = tree.Entries.Where(e => e.Directory).Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
         foreach (var f in tree.Entries)
         {
-            if (!IsOrdinaryName(f.Name) || f.FileId == 0 || f.Size < 0 ||
+            if (!IsRelativeName(f.Name) || f.FileId == 0 || f.Size < 0 ||
+                f.Directory && (f.Size != 0 || f.ModifiedUtcTicks != 1 || f.Sha256 != DirectoryDigest) ||
                 f.ModifiedUtcTicks <= 0 || f.ModifiedUtcTicks > DateTime.MaxValue.Ticks ||
-                f.Sha256.Length != 64 || !f.Sha256.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))
-                throw new IOException("An entry is not supported by the verified flat move.");
+                f.Sha256 is null || f.Sha256.Length != 64 ||
+                !f.Sha256.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+                throw new IOException("A file or folder is not eligible for a verified move.");
+            int slash = f.Name.LastIndexOf('/');
+            if (slash >= 0 && !directories.Contains(f.Name[..slash]))
+                throw new IOException("A verified entry is missing its exact parent folder.");
         }
     }
 
-    public static bool IsOrdinaryName(string value)
+    public static IEnumerable<MoveFileIdentity> OrderForRetirement(IEnumerable<MoveFileIdentity> entries) =>
+        entries.OrderBy(e => e.Directory).ThenByDescending(e => e.Directory ? e.Name.Count(c => c == '/') : 0)
+            .ThenBy(e => e.Name, StringComparer.Ordinal);
+
+    public static bool IsRelativeName(string? value) =>
+        value is not null && value.Length > 0 && value.Split('/').All(IsOrdinaryName);
+
+    // Deliberately separate from VeraStatus's narrow ASCII provider-output parser.
+    public static void RequireLocalMovePath(string path)
     {
-        if (value.Length is < 1 or > 100 || value.StartsWith('.') || value.StartsWith(' ') ||
-            value.EndsWith('.') || value.EndsWith(' ') || value.Any(x => !char.IsAsciiLetterOrDigit(x) && x is not ('.' or '-' or '_' or ' ')))
+        if (path.Length is < 3 or >= 260 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\' ||
+            path.Length > 3 && !path[3..].Split('\\').All(IsOrdinaryName))
+            throw new IOException("Use a regular local Windows path under 260 characters; links and alternate streams are not supported.");
+    }
+
+    public static bool IsOrdinaryName(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 255 || value[0] == ' ' ||
+            value.EndsWith('.') || value.EndsWith(' ') || value.Any(c => char.IsControl(c) || "<>:\"/\\|?*".Contains(c)))
             return false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (char.IsHighSurrogate(value[i]))
+            {
+                if (i + 1 >= value.Length || !char.IsLowSurrogate(value[++i])) return false;
+            }
+            else if (char.IsLowSurrogate(value[i])) return false;
+        }
         string first = value.Split('.')[0].TrimEnd().ToUpperInvariant();
-        return first is not ("CON" or "PRN" or "AUX" or "NUL") &&
+        return first is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") &&
             !(first.Length == 4 && (first.StartsWith("COM", StringComparison.Ordinal) || first.StartsWith("LPT", StringComparison.Ordinal))
-              && first[3] is >= '0' and <= '9');
+              && (first[3] is >= '0' and <= '9' or '¹' or '²' or '³'));
     }
 }

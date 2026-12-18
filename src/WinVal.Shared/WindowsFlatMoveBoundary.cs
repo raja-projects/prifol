@@ -14,15 +14,17 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
     private readonly SafeFileHandle _sourceParent;
     private Snapshot? _destination, _quarantine;
     private readonly Func<string>? _createOwnedStage;
+    private readonly Guid _operation;
     private Guid _heldOperation;
     private const uint Read = 0x80000000, ReadAttributes = 0x80, Delete = 0x10000;
     private const uint ShareRead = 1, ShareReadWrite = 3;
 
-    public WindowsFlatMoveBoundary(MountedRootLease mount, string source, Func<string>? createOwnedStage = null)
+    public WindowsFlatMoveBoundary(MountedRootLease mount, string source, Func<string>? createOwnedStage = null, Guid operation = default)
     {
         if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess) throw new PlatformNotSupportedException();
         _mount = mount;
         _createOwnedStage = createOwnedStage;
+        _operation = operation;
         _source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
         _parent = Path.GetDirectoryName(_source) ?? throw new IOException("Ordinary source required.");
         var sourceRoot = Path.GetPathRoot(_source) ?? throw new IOException("Source volume unavailable.");
@@ -31,8 +33,9 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
             name.Equals("WinVal-Move-Journal", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("events.jsonl", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith(".prifol-copy-", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(sourceRoot, mount.Root, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Ineligible source name or volume.");
+            throw new IOException("Choose a regular folder on a different local volume than the vault.");
         _final = Path.Combine(mount.Root, name);
         ValidatePath(_source); ValidatePath(_final);
         for (DirectoryInfo? d = new(_parent); d is not null; d = d.Parent)
@@ -52,14 +55,27 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         _mount.Recheck();
         if (Exists(_final)) throw new IOException("The destination already exists.");
         using var original = Acquire(_source, exclusiveSource: true, folderDelete: false);
-        var snapshot = Prove(original);
+        RequireSourceNative(original);
         using var root = Open(_mount.Root, ReadAttributes, ShareReadWrite, directory: true);
         VerifyNativeRoot(root);
-        if (Metadata(root).Serial == snapshot.VolumeSerial)
+        if (Metadata(root).Serial == Metadata(original.Directory).Serial)
             throw new IOException("Source and target are the same volume.");
-        long needed = snapshot.Entries.Aggregate(1_048_576L, (n, f) => checked(n + f.Size));
+        long needed = original.Files.Values.Aggregate(1_048_576L, (n, file) => checked(n + file.Length));
         if (new DriveInfo(_mount.Root).AvailableFreeSpace < needed)
             throw new IOException("Insufficient verified vault capacity.");
+        var snapshot = Prove(original);
+        if (_operation != Guid.Empty)
+        {
+            string quarantine = Quarantine(_operation);
+            string staged = EncryptedFlatMoveJournal.StagingDataPath(_mount.Root, _operation);
+            ValidatePath(staged);
+            foreach (var entry in snapshot.Entries)
+            {
+                _ = Local(quarantine, entry.Name);
+                _ = Local(staged, entry.Name);
+                _ = Local(_final, entry.Name);
+            }
+        }
         return snapshot;
     }
 
@@ -102,11 +118,11 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         {
             if (_heldOperation != operation) throw new IOException("The held recovery folder belongs to a different operation.");
             RequireSourceNative(_quarantine);
-            return new(TreeLocation.Quarantine, MatchSuffix(original, Prove(_quarantine, allowEmpty: true)));
+            return new(TreeLocation.Quarantine, MatchSuffix(original, Prove(_quarantine)));
         }
-        using var snapshot = Acquire(quarantine, exclusiveSource: true, folderDelete: false, allowEmpty: true);
+        using var snapshot = Acquire(quarantine, exclusiveSource: true, folderDelete: false);
         RequireSourceNative(snapshot);
-        return new(TreeLocation.Quarantine, MatchSuffix(original, Prove(snapshot, allowEmpty: true)));
+        return new(TreeLocation.Quarantine, MatchSuffix(original, Prove(snapshot)));
     }
 
     public void RenameToQuarantine(MoveTree original, Guid operation)
@@ -131,16 +147,41 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         Rename(directory, quarantine);
     }
 
+    public bool TryRestoreUnretired(MoveTree original, Guid operation)
+    {
+        CheckParent();
+        _mount.Recheck();
+        string quarantine = Quarantine(operation);
+        if (Exists(_source) || !Exists(quarantine)) return false;
+        _quarantine?.Dispose();
+        _quarantine = null;
+        using (var snapshot = Acquire(quarantine, exclusiveSource: true, folderDelete: false))
+        {
+            RequireSourceNative(snapshot);
+            VerifyExactTree(original, Prove(snapshot));
+        }
+        using var dir = Open(quarantine, ReadAttributes | Delete, ShareReadWrite, directory: true);
+        var info = Metadata(dir);
+        ValidateOrdinary(info, true);
+        if (info.Serial != original.VolumeSerial || Id(info) != original.FolderId ||
+            !string.Equals(Native(dir), Native(_sourceParent) + "\\" + Path.GetFileName(quarantine), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("The exact original recovery folder could not be re-established.");
+        _mount.Recheck();
+        Rename(dir, _source); // Same-volume, no-overwrite restore. Never guesses or reconstructs source.
+        dir.Dispose();
+        return ReconcileSource(original, operation) == new MoveWitness(TreeLocation.Original, 0);
+    }
+
     public void HoldVerifiedQuarantine(MoveTree original, Guid operation, int missingPrefix)
     {
         CheckParent();
         if (Exists(_source) || _destination is null || _quarantine is not null)
             throw new IOException("The exact isolated recovery state is not established.");
-        var view = Acquire(Quarantine(operation), exclusiveSource: true, folderDelete: true, allowEmpty: true);
+        var view = Acquire(Quarantine(operation), exclusiveSource: true, folderDelete: true);
         try
         {
             RequireSourceNative(view);
-            if (MatchSuffix(original, Prove(view, allowEmpty: true)) != missingPrefix)
+            if (MatchSuffix(original, Prove(view)) != missingPrefix)
                 throw new IOException("A quarantined entry changed or unexpectedly disappeared.");
             _mount.Recheck();
             _quarantine = view;
@@ -157,16 +198,28 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         _mount.Recheck();
         CheckParent();
         RequireSourceNative(q);
-        if (MatchSuffix(original, Prove(q, allowEmpty: true)) != index)
+        if (MatchSuffix(original, Prove(q)) != index)
             throw new IOException("The remaining held source entries are no longer exact.");
-        string name = original.Entries[index].Name;
-        if (!q.Files.TryGetValue(name, out var file) || ProveFile(file, name) != original.Entries[index])
-            throw new IOException("The specific source handle is no longer verified.");
-        SetDisposition(file.SafeFileHandle);
-        file.Dispose(); // close only the exact marked handle
-        q.Files.Remove(name);
-        if (Exists(Path.Combine(q.Path, name)))
-            throw new IOException("The exact source entry is not absent.");
+        var expected = original.Entries[index];
+        string path = Local(q.Path, expected.Name);
+        if (expected.Directory)
+        {
+            if (!q.Directories.TryGetValue(expected.Name, out var folder) ||
+                ProveDirectory(folder, expected.Name) != expected || Directory.EnumerateFileSystemEntries(path).Any())
+                throw new IOException("The exact nested folder is not verified empty.");
+            SetDisposition(folder); // No recursive directory deletion.
+            folder.Dispose();
+            q.Directories.Remove(expected.Name);
+        }
+        else
+        {
+            if (!q.Files.TryGetValue(expected.Name, out var file) || ProveFile(file, expected.Name) != expected)
+                throw new IOException("The specific source file is no longer verified.");
+            SetDisposition(file.SafeFileHandle);
+            file.Dispose();
+            q.Files.Remove(expected.Name);
+        }
+        if (Exists(path)) throw new IOException("The exact source entry is not absent.");
     }
 
     public void RetireEmptyHeldDirectory(MoveTree original)
@@ -175,7 +228,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         _mount.Recheck();
         CheckParent();
         RequireSourceNative(q);
-        if (q.Files.Count != 0 || MatchSuffix(original, Prove(q, allowEmpty: true)) != original.Entries.Length)
+        if (q.Files.Count != 0 || q.Directories.Count != 0 || MatchSuffix(original, Prove(q)) != original.Entries.Length)
             throw new IOException("Quarantined directory is not independently confirmed empty.");
         SetDisposition(q.Directory); // Windows refuses a nonempty directory; no recursion.
         q.Dispose();
@@ -184,51 +237,89 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
             throw new IOException("The original path was not confirmed absent.");
     }
 
-    private Snapshot Acquire(string path, bool exclusiveSource, bool folderDelete, bool allowEmpty = false)
+    private Snapshot Acquire(string path, bool exclusiveSource, bool folderDelete)
     {
         ValidatePath(path);
         var directory = Open(path, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true);
         var snapshot = new Snapshot(path, directory);
         try
         {
-            ValidateOrdinary(Metadata(directory), true);
-            ValidateStreams(directory, true);
-            var names = Names(path);
-            if (!allowEmpty && names.Length == 0) throw new IOException("Source folder is empty.");
-            foreach (string name in names)
+            void Walk(string at, string prefix, SafeFileHandle held)
             {
-                var h = Open(Path.Combine(path, name), Read | (exclusiveSource ? Delete : 0),
-                    exclusiveSource ? 0 : ShareRead, directory: false);
-                try { snapshot.Files.Add(name, new FileStream(h, FileAccess.Read)); }
-                catch { h.Dispose(); throw; }
+                ValidateOrdinary(Metadata(held), true);
+                ValidateStreams(held, true);
+                foreach (var entry in Level(at))
+                {
+                    string relative = prefix + entry.Name;
+                    string full = Path.Combine(at, entry.Name);
+                    if (entry.Directory)
+                    {
+                        var child = Open(full, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true);
+                        try { snapshot.Directories.Add(relative, child); }
+                        catch { child.Dispose(); throw; }
+                        Walk(full, relative + "/", child);
+                    }
+                    else
+                    {
+                        var child = Open(full, Read | (exclusiveSource ? Delete : 0),
+                            exclusiveSource ? 0 : ShareRead, directory: false);
+                        try { snapshot.Files.Add(relative, new FileStream(child, FileAccess.Read)); }
+                        catch { child.Dispose(); throw; }
+                    }
+                }
             }
-            _ = Prove(snapshot, allowEmpty);
+            Walk(path, "", directory);
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }
     }
 
-    private static MoveTree Prove(Snapshot snapshot, bool allowEmpty = false)
+    private static MoveTree Prove(Snapshot snapshot)
     {
-        var info = Metadata(snapshot.Directory);
-        ValidateOrdinary(info, true);
-        ValidateStreams(snapshot.Directory, true);
-        string[] names = Names(snapshot.Path);
-        if (!allowEmpty && names.Length == 0 ||
-            !names.SequenceEqual(snapshot.Files.Keys.Order(StringComparer.Ordinal), StringComparer.Ordinal))
-            throw new IOException("Directory mapping/contents changed while its entries were held.");
-        string native = Native(snapshot.Directory);
+        var root = Metadata(snapshot.Directory);
+        string rootNative = Native(snapshot.Directory);
         var entries = new List<MoveFileIdentity>();
-        foreach (string name in names)
+        void Walk(string at, string prefix, SafeFileHandle held)
         {
-            var file = snapshot.Files[name];
-            if (!string.Equals(Native(file.SafeFileHandle), native + "\\" + name, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("A held file is not bound to the exact validated directory.");
-            if (Metadata(file.SafeFileHandle).Serial != info.Serial)
-                throw new IOException("A held file is on a different volume.");
-            entries.Add(ProveFile(file, name));
+            ValidateOrdinary(Metadata(held), true);
+            ValidateStreams(held, true);
+            foreach (var entry in Level(at))
+            {
+                string relative = prefix + entry.Name;
+                string expectedNative = rootNative + "\\" + relative.Replace('/', '\\');
+                if (entry.Directory)
+                {
+                    if (!snapshot.Directories.TryGetValue(relative, out var child) ||
+                        !string.Equals(Native(child), expectedNative, StringComparison.OrdinalIgnoreCase) ||
+                        Metadata(child).Serial != root.Serial)
+                        throw new IOException("A held folder is not bound to the exact selected tree.");
+                    entries.Add(ProveDirectory(child, relative));
+                    Walk(Path.Combine(at, entry.Name), relative + "/", child);
+                }
+                else
+                {
+                    if (!snapshot.Files.TryGetValue(relative, out var file) ||
+                        !string.Equals(Native(file.SafeFileHandle), expectedNative, StringComparison.OrdinalIgnoreCase) ||
+                        Metadata(file.SafeFileHandle).Serial != root.Serial)
+                        throw new IOException("A held file is not bound to the exact selected tree.");
+                    entries.Add(ProveFile(file, relative));
+                }
+            }
         }
-        return new(info.Serial, Id(info), entries.ToArray());
+        Walk(snapshot.Path, "", snapshot.Directory);
+        if (entries.Count != snapshot.Files.Count + snapshot.Directories.Count)
+            throw new IOException("The selected tree changed while its entries were held.");
+        return new(root.Serial, Id(root), VerifiedFlatFolderMove.OrderForRetirement(entries).ToArray());
+    }
+
+    private static MoveFileIdentity ProveDirectory(SafeFileHandle directory, string relative)
+    {
+        var info = Metadata(directory);
+        ValidateOrdinary(info, true);
+        ValidateStreams(directory, true);
+        // Directory dates can change as their already-verified children are retired.
+        // Directories are matched by identity and path, and retired only when empty.
+        return new(relative, Id(info), 0, 1, VerifiedFlatFolderMove.DirectoryDigest, Directory: true);
     }
 
     private static MoveFileIdentity ProveFile(FileStream file, string name)
@@ -244,23 +335,29 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         return new(name, Id(after), length, DateTime.FromFileTimeUtc((long)after.Modified).Ticks, sha);
     }
 
-    private static string[] Names(string path)
+    private static (string Name, bool Directory)[] Level(string path)
     {
-        var all = Directory.EnumerateFileSystemEntries(path).Take(VerifiedFlatFolderMove.MaxEntries + 1).ToArray();
-        if (all.Length > VerifiedFlatFolderMove.MaxEntries) throw new IOException("The folder exceeds the supported flat file count.");
-        var names = new List<string>();
-        foreach (var item in all)
+        var entries = new List<(string Name, bool Directory)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var full in Directory.EnumerateFileSystemEntries(path))
         {
-            ValidatePath(item);
-            string name = Path.GetFileName(item);
-            if (!VerifiedFlatFolderMove.IsOrdinaryName(name) ||
-                (File.GetAttributes(item) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new IOException("Nested, linked or unsupported entries are refused.");
-            names.Add(name);
+            ValidatePath(full);
+            string name = Path.GetFileName(full);
+            var attributes = File.GetAttributes(full);
+            if (!VerifiedFlatFolderMove.IsOrdinaryName(name) || !seen.Add(name) ||
+                (attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("Linked, ambiguous, or unsupported entries cannot be moved.");
+            entries.Add((name, (attributes & FileAttributes.Directory) != 0));
         }
-        if (names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Count)
-            throw new IOException("Ambiguous file names.");
-        return names.Order(StringComparer.Ordinal).ToArray();
+        return entries.ToArray();
+    }
+
+    private static string Local(string root, string relative)
+    {
+        if (!VerifiedFlatFolderMove.IsRelativeName(relative)) throw new IOException("Invalid relative move path.");
+        string path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+        ValidatePath(path);
+        return path;
     }
 
     private void CheckParent()
@@ -334,12 +431,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         catch (DirectoryNotFoundException) { return false; }
     }
 
-    private static void ValidatePath(string path)
-    {
-        string adjusted = path.Length == 3 && path.EndsWith('\\') ? path + "__root__" : path;
-        if (adjusted.Length >= 260 || StatusProof.Normalize(adjusted) != adjusted)
-            throw new IOException("Long, noncanonical, or redirected path syntax is refused.");
-    }
+    private static void ValidatePath(string path) => VerifiedFlatFolderMove.RequireLocalMovePath(path);
 
     private static SafeFileHandle Open(string path, uint rights, uint share, bool directory)
     {
@@ -415,7 +507,15 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary
         public string Path { get; } = path;
         public SafeFileHandle Directory { get; } = directory;
         public Dictionary<string, FileStream> Files { get; } = new(StringComparer.Ordinal);
-        public void Dispose() { foreach (var file in Files.Values) file.Dispose(); Files.Clear(); Directory.Dispose(); }
+        public Dictionary<string, SafeFileHandle> Directories { get; } = new(StringComparer.Ordinal);
+        public void Dispose()
+        {
+            foreach (var file in Files.Values) file.Dispose();
+            Files.Clear();
+            foreach (var dir in Directories.Values.Reverse()) dir.Dispose();
+            Directories.Clear();
+            Directory.Dispose();
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]

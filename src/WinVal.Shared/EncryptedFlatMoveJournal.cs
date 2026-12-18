@@ -21,14 +21,15 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     };
     private sealed record Envelope(string Source, FolderMoveState State);
     private string StagePath => Path.Combine(_operationDirectory, "copy-stage");
+    internal static string StagingDataPath(string mount, Guid operation) =>
+        Path.Combine(mount, "WinVal-Move-Journal", operation.ToString("N"), "copy-stage", "data");
     private string JournalPath => Path.Combine(_operationDirectory, "movejournal.json");
 
     public EncryptedFlatMoveJournal(MountedRootLease mount, string source, Guid operation, bool existing)
     {
         if (!OperatingSystem.IsWindows() || operation == Guid.Empty) throw new ArgumentException("Verified operation and Windows required.");
         _mount = mount; _source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source)); _operation = operation;
-        if (_source.Length >= 260 || StatusProof.Normalize(_source) != _source)
-            throw new IOException("The move source cannot be bound to this journal.");
+        VerifiedFlatFolderMove.RequireLocalMovePath(_source);
         string root = Path.Combine(mount.Root, "WinVal-Move-Journal");
         mount.Recheck();
         if (!Directory.Exists(root) && !CreateDirectoryW(root, IntPtr.Zero))
@@ -107,7 +108,7 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     {
         RequireOrdinaryFile(path);
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (file.Length is < 1 or > 131072) throw new IOException("Unexpected journal contents.");
+        if (file.Length < 1) throw new IOException("Unexpected journal contents.");
         var envelope = JsonSerializer.Deserialize<Envelope>(file, _json);
         if (envelope is null || string.IsNullOrWhiteSpace(envelope.Source) || envelope.State is null ||
             envelope.State.Original is null || envelope.State.Original.Entries is null)
@@ -137,18 +138,31 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         if (contents.Contains("data"))
         {
             using var data = HoldForRemoval(dataPath, directory: true);
-            var names = state.Original.Entries.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-            var staged = Directory.GetFileSystemEntries(dataPath);
-            if (staged.Any(p => !names.Contains(Path.GetFileName(p)!)))
-                throw new IOException("Unexpected staged files; WinVal left them in place.");
-            // Acquire all exact ordinary handles before removing anything.
-            var files = new List<SafeFileHandle>();
+            var known = state.Original.Entries.ToDictionary(f => f.Name, StringComparer.Ordinal);
+            var held = new Dictionary<string, (MoveFileIdentity Proof, SafeFileHandle Handle)>(StringComparer.Ordinal);
             try
             {
-                foreach (var file in staged) files.Add(HoldForRemoval(file, directory: false));
-                foreach (var file in files) MarkForRemoval(file);
+                void Collect(string at, string prefix)
+                {
+                    foreach (string path in Directory.EnumerateFileSystemEntries(at))
+                    {
+                        string relative = prefix + Path.GetFileName(path);
+                        if (!known.TryGetValue(relative, out var proof))
+                            throw new IOException("Unexpected staged entry; WinVal left the staging tree in place.");
+                        var handle = HoldForRemoval(path, proof.Directory);
+                        held.Add(relative, (proof, handle));
+                        if (proof.Directory) Collect(path, relative + "/");
+                    }
+                }
+                Collect(dataPath, "");
+                foreach (var entry in VerifiedFlatFolderMove.OrderForRetirement(held.Values.Select(e => e.Proof)))
+                {
+                    var handle = held[entry.Name].Handle;
+                    MarkForRemoval(handle);
+                    handle.Dispose();
+                }
             }
-            finally { foreach (var file in files) file.Dispose(); }
+            finally { foreach (var item in held.Values) item.Handle.Dispose(); }
             MarkForRemoval(data);
         }
         if (contents.Contains("incomplete.txt"))
