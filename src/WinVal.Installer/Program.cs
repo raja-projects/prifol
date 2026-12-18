@@ -33,7 +33,7 @@ Exclude(WinValPaths.CliExe);
 
 Console.WriteLine("[2/7] Encryption engine");
 FastStartupOff();
-InstallVeraCrypt();
+var engineInstalledHere = InstallVeraCrypt();
 Exclude(WinValPaths.VeraCryptDir);
 Exclude(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe"));
 Exclude(Path.Combine(WinValPaths.VeraCryptDir, "veracrypt.sys"));
@@ -53,6 +53,10 @@ new DirectoryInfo(WinValPaths.Backup).Attributes |= FileAttributes.Hidden | File
 Console.WriteLine("[5/7] Autostart");
 using (var run = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
     run.SetValue(WinValPaths.RunValue, "\"" + WinValPaths.AppExe + "\"");
+
+EngineShortcutCleanup.RemoveForFreshInstall(engineInstalledHere,
+    Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
+    Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu));
 
 Console.WriteLine("[6/7] Apps list");
 using (var u = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\WinVal"))
@@ -90,22 +94,21 @@ static void FastStartupOff()
     catch { Console.WriteLine("  fast startup skipped"); }
 }
 
-static void InstallVeraCrypt()
+static bool InstallVeraCrypt()
 {
     if (File.Exists(Path.Combine(WinValPaths.VeraCryptDir, "VeraCrypt.exe")))
     {
         Console.WriteLine("  already installed");
-        return;
+        return false;
     }
 
     var msi = Path.Combine(AppContext.BaseDirectory, "engine.msi");
-    if (!File.Exists(msi)) { Console.WriteLine("  msi missing"); return; }
+    if (!File.Exists(msi)) { Console.WriteLine("  msi missing"); return false; }
 
     var log = Path.Combine(Path.GetTempPath(), "winval-vc.log");
     var code = Run("msiexec.exe",
         "/i \"" + msi + "\" /qn /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 INSTALLDIR=\"" + WinValPaths.VeraCryptDir + "\" /l*v \"" + log + "\"", 240000);
     Console.WriteLine("  exit " + code);
-    HideEngineEntry();
 
     if (code != 0 && code != 3010)
     {
@@ -113,6 +116,11 @@ static void InstallVeraCrypt()
             "/i \"" + msi + "\" /qb /norestart ACCEPTLICENSE=YES DISABLESCREENPROTECTION=1 INSTALLDIR=\"" + WinValPaths.VeraCryptDir + "\"", 300000);
         Console.WriteLine("  retry exit " + code);
     }
+
+    var installed = (code == 0 || code == 3010) &&
+        File.Exists(Path.Combine(WinValPaths.VeraCryptDir, VerifiedInstallFiles.Engine));
+    if (installed) HideEngineEntry();
+    return installed;
 }
 
 static void HideEngineEntry()

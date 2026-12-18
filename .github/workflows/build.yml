@@ -114,17 +114,63 @@ jobs:
           Copy-Item "GETTING-STARTED.txt" dist\
           Copy-Item "USAGE.md" dist\
 
-      - name: Package installer
+      - name: Package and verify installer SFX
         shell: pwsh
         run: |
-          $cfg = ";!@Install@!UTF-8!`r`nTitle=`"WinVal Setup`"`r`nRunProgram=`"WinVal.Setup.exe`"`r`n;!@InstallEnd@!`r`n"
-          $enc = New-Object System.Text.UTF8Encoding($false)
-          [IO.File]::WriteAllText("$PWD\dist\config.txt", $cfg, $enc)
-          & "C:\Program Files\7-Zip\7z.exe" a -mx=9 -sfx"C:\Program Files\7-Zip\7z.sfx" WinVal-Setup.exe ".\dist\*"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $length = (Get-Item WinVal-Setup.exe).Length
-          Write-Host "packaged $length"
-          if ($length -lt 1000000) { exit 1 }
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          # The installer module was moved out of 7-Zip Extra into the official LZMA SDK.
+          $sdk = Join-Path $env:RUNNER_TEMP "lzma2606.7z"
+          $sdkSha = '1D9DA340870B12712E9068BE178A4436FBAD785486B62AED6E2AA88EA1E3BB65'
+          curl.exe --fail --location --retry 3 -o $sdk https://github.com/ip7z/7zip/releases/download/26.06/lzma2606.7z
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the official 7-Zip LZMA SDK." }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $sdk).Hash -cne $sdkSha) {
+            throw "The official 7-Zip LZMA SDK was not the pinned archive."
+          }
+          & $sevenZip e $sdk 'bin/7zSD.sfx' "-o$PWD" -y
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath .\7zSD.sfx -PathType Leaf)) {
+            throw "The official LZMA SDK does not contain the required 7zSD.sfx installer module."
+          }
+
+          # Keep config.txt outside the payload: the SFX reads it before it opens the 7z archive.
+          Push-Location dist
+          try {
+            & $sevenZip a -t7z -mx=9 -m0=LZMA2 -mf=off ..\archive.7z WinVal.Setup.exe engine.msi payload GETTING-STARTED.txt USAGE.md
+            if ($LASTEXITCODE -ne 0) { throw "Could not package the installer payload." }
+          } finally { Pop-Location }
+          $cfg = @'
+          ;!@Install@!UTF-8!
+          Title="WinVal Setup"
+          RunProgram="WinVal.Setup.exe"
+          ;!@InstallEnd@!
+          '@
+          $cfg = $cfg.Replace([string][char]13, '').Replace([string][char]10, [string][char]13 + [char]10) + [char]13 + [char]10
+          [IO.File]::WriteAllText((Join-Path $PWD 'config.txt'), $cfg, [Text.UTF8Encoding]::new($false))
+          cmd.exe /d /c 'copy /b 7zSD.sfx+config.txt+archive.7z WinVal-Setup.exe'
+          if ($LASTEXITCODE -ne 0) { throw "Could not concatenate installer stub, config, and payload." }
+
+          $file = Get-Item -LiteralPath .\WinVal-Setup.exe
+          if ($file.Length -lt 1000000) { throw "The outer installer is incomplete." }
+          $inputStream = $file.OpenRead()
+          try {
+            $prefix = [byte[]]::new(512KB)
+            $inputStream.ReadExactly($prefix)
+            $stubLength = (Get-Item -LiteralPath .\7zSD.sfx).Length
+            if ($stubLength + [Text.Encoding]::UTF8.GetByteCount($cfg) -gt $prefix.Length) {
+              throw "The installer config extends beyond the first 512 KB."
+            }
+            $header = [Text.Encoding]::ASCII.GetString($prefix, [int]$stubLength, $prefix.Length - [int]$stubLength)
+            if (-not $header.StartsWith($cfg, [StringComparison]::Ordinal)) {
+              throw "The SFX config is not immediately after the installer module."
+            }
+            $start = $header.IndexOf(';!@Install@!UTF-8!', [StringComparison]::Ordinal)
+            $program = $header.IndexOf('RunProgram="WinVal.Setup.exe"', [StringComparison]::Ordinal)
+            $end = $header.IndexOf(';!@InstallEnd@!', [StringComparison]::Ordinal)
+            if ($start -lt 0 -or $program -le $start -or $end -le $program) {
+              throw "Installer launch config is absent or incomplete in the first 512 KB of WinVal-Setup.exe."
+            }
+          } finally { $inputStream.Dispose() }
+          Write-Host ("WinVal-Setup.exe SHA-256: " + (Get-FileHash -Algorithm SHA256 -LiteralPath .\WinVal-Setup.exe).Hash)
+          Write-Host ("WinVal.Setup.exe SHA-256: " + (Get-FileHash -Algorithm SHA256 -LiteralPath .\dist\WinVal.Setup.exe).Hash)
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -140,8 +186,10 @@ jobs:
           # A hosted runner's VeraCrypt driver install is unreliable and cannot reboot.
           # Mounting, locking, and unlocking remain clean Windows 10 and Windows 11 VM tests.
           Write-Host "wv shim and launch path only. No vault mount is attempted or verified."
-          & "$PWD\dist\WinVal.Setup.exe"
-          if ($LASTEXITCODE -ne 0) { Write-Host "Setup exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          # Start the actual uploaded executable: it must launch the inner setup.
+          $outer = Start-Process -FilePath "$PWD\WinVal-Setup.exe" -ArgumentList "-y" -WindowStyle Hidden -PassThru
+          if (-not $outer.WaitForExit(480000)) { throw "Outer setup did not finish within eight minutes." }
+          if ($outer.ExitCode -ne 0) { throw "Outer setup exited $($outer.ExitCode)." }
 
           $installedSetup = Join-Path $env:LOCALAPPDATA "WinVal\WinVal.Setup.exe"
           if (-not (Test-Path $installedSetup -PathType Leaf)) { Write-Host "Persistent setup image missing"; exit 1 }

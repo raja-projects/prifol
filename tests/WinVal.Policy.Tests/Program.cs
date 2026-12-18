@@ -7,6 +7,73 @@ static void Demand(bool value, string title)
     if (!value) throw new Exception(title);
     Console.WriteLine("PASS " + title);
 }
+CheckV1PackagingPolicies();
+
+static void CheckV1PackagingPolicies()
+{
+    var root = Path.Combine(Path.GetTempPath(), "WinVal-launch-policy-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var engineDir = Path.Combine(root, "Engine files");
+        Directory.CreateDirectory(engineDir);
+        File.WriteAllText(Path.Combine(engineDir, VerifiedInstallFiles.Engine), "not a real executable");
+        var formatter = Path.Combine(engineDir, VerifiedInstallFiles.Formatter);
+        var pointer = Path.Combine(root, "vault.path");
+        var container = Path.Combine(root, "Test vault.dat");
+        const string placeholderCode = "quote\" and spaces 9";
+        bool Create(Func<System.Diagnostics.ProcessStartInfo, int> run) =>
+            WinVal.App.Vault.CreateWithFormatter(container, 1, placeholderCode, engineDir, pointer, run);
+        Demand(!Create(_ => throw new Exception("Missing formatter was invoked")) && !File.Exists(pointer),
+            "vault creation requires the formatter rather than the mount executable");
+        File.WriteAllText(formatter, "synthetic formatter");
+        Demand(!Create(_ => 0) && !File.Exists(pointer),
+            "formatter success with no output never publishes vault.path");
+        Demand(!Create(_ => { File.WriteAllBytes(container, [0]); return 0; }) && !File.Exists(pointer),
+            "formatter success with the wrong byte length never publishes vault.path");
+        Demand(!Create(_ => throw new Exception("Existing file was passed to the formatter")) &&
+            new FileInfo(container).Length == 1, "an existing container is not passed to /force");
+        File.Delete(container);
+        void CreateExactFile()
+        {
+            using var file = File.Create(container);
+            file.SetLength(1024L * 1024L);
+        }
+        Demand(!Create(_ => { CreateExactFile(); return 1; }) && !File.Exists(pointer),
+            "nonzero formatter result is refused even if the output size matches");
+        File.Delete(container);
+        Demand(Create(start =>
+        {
+            Demand(start.FileName == formatter && !start.UseShellExecute && start.WorkingDirectory == engineDir &&
+                start.Arguments.Length == 0 && start.ArgumentList.SequenceEqual(new[] {
+                    "/create", container, "/size", "1M", "/password", placeholderCode, "/hash", "sha512",
+                    "/encryption", "AES", "/filesystem", "NTFS", "/quick", "/force", "/silent"
+                }), "the formatter receives separate argv elements including paths and codes with spaces or quotes");
+            CreateExactFile();
+            return 0;
+        }) && File.ReadAllText(pointer) == container, "exact formatter output publishes the vault pointer");
+
+        var desktop = Path.Combine(root, "Public Desktop");
+        var startMenu = Path.Combine(root, "Common Start Menu");
+        var engineMenu = Path.Combine(startMenu, "Programs", "VeraCrypt");
+        Directory.CreateDirectory(desktop);
+        Directory.CreateDirectory(engineMenu);
+        var link = Path.Combine(desktop, "VeraCrypt.lnk");
+        var menuLink = Path.Combine(engineMenu, "VeraCrypt.lnk");
+        var other = Path.Combine(startMenu, "Programs", "Other.lnk");
+        File.WriteAllText(link, "synthetic shortcut");
+        File.WriteAllText(menuLink, "synthetic shortcut");
+        File.WriteAllText(other, "unrelated shortcut");
+        EngineShortcutCleanup.RemoveForFreshInstall(false, desktop, startMenu);
+        Demand(File.Exists(link) && File.Exists(menuLink), "an already present engine keeps its shortcuts");
+        EngineShortcutCleanup.RemoveForFreshInstall(true, desktop, startMenu);
+        Demand(!File.Exists(link) && !Directory.Exists(engineMenu) && File.Exists(other) &&
+            File.Exists(formatter) && File.Exists(Path.Combine(engineDir, VerifiedInstallFiles.Engine)),
+            "a fresh engine install removes only its two shortcut locations, not the engine");
+    }
+    finally { Directory.Delete(root, recursive: true); }
+}
+
 var root = Path.Combine(Path.GetTempPath(), "WinVal-policy-" + Guid.NewGuid().ToString("N"), "WinVal");
 var cache = Path.Combine(root, "repair");
 Directory.CreateDirectory(cache);

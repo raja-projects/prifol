@@ -17,14 +17,48 @@ public static class Vault
     public static bool Exists => FilePath.Length > 0 && File.Exists(FilePath);
     public static bool IsMounted => Directory.Exists(Letter + "\\");
 
-    public static bool Create(string path, int sizeMb, string password)
+    public static bool Create(string path, int sizeMb, string password) =>
+        CreateWithFormatter(path, sizeMb, password, WinValPaths.VeraCryptDir, Pointer, start =>
+        {
+            using var process = Process.Start(start);
+            return process is not null && process.WaitForExit(900_000) ? process.ExitCode : -1;
+        });
+
+    internal static bool CreateWithFormatter(string path, int sizeMb, string password, string engineDirectory,
+        string pointer, Func<ProcessStartInfo, int> run)
     {
-        if (!File.Exists(Vc)) return false;
-        var code = Run("/c /q /s /v \"" + path + "\" /s " + sizeMb + "M /e /p \"" + password +
-                       "\" /k \"\" /h sha512 /f NTFS /d", 900000);
-        if (code != 0) return false;
-        File.WriteAllText(Pointer, path);
-        return true;
+        var formatter = Path.Combine(engineDirectory, VerifiedInstallFiles.Formatter);
+        if (sizeMb <= 0 || !File.Exists(formatter)) return false;
+        try
+        {
+            path = Path.GetFullPath(path);
+            // /force allows silent creation, not replacing a previously existing container.
+            if (Path.Exists(path) || new FileInfo(path).LinkTarget is not null) return false;
+            var start = new ProcessStartInfo(formatter)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = engineDirectory
+            };
+            // Do not log ArgumentList: it contains the caller's vault password.
+            foreach (var argument in new[]
+            {
+                "/create", path, "/size", sizeMb.ToString(System.Globalization.CultureInfo.InvariantCulture) + "M",
+                "/password", password, "/hash", "sha512", "/encryption", "AES",
+                "/filesystem", "NTFS", "/quick", "/force", "/silent"
+            })
+                start.ArgumentList.Add(argument);
+            if (run(start) != 0 || !File.Exists(path) ||
+                new FileInfo(path).Length != (long)sizeMb * 1024L * 1024L)
+                return false;
+            File.WriteAllText(pointer, path);
+            return true;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
+                                              or System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     public static bool Mount(string password)
