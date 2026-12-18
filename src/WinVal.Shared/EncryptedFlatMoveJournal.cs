@@ -83,9 +83,19 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         string root = Path.Combine(mount.Root, "WinVal-Move-Journal");
         if (!EntryExists(root)) return [];
         RequireOrdinaryDirectory(root);
-        string[] paths = Directory.GetFileSystemEntries(root);
+        using var parent = OpenBound(mount, root, directory: true, access: 0x80, share: 3);
+        var unresolved = new List<string>();
+        foreach (string path in Directory.GetFileSystemEntries(root).Order(StringComparer.Ordinal))
+        {
+            string name = Path.GetFileName(path);
+            bool resolved = name.StartsWith("resolved-", StringComparison.Ordinal);
+            string raw = resolved ? name[9..] : name;
+            if (!Guid.TryParseExact(raw, "N", out Guid operation) || operation == Guid.Empty ||
+                raw != operation.ToString("N") || !TryPruneShell(mount, root, operation, resolved))
+                unresolved.Add(path);
+        }
         mount.Recheck();
-        return paths.Order(StringComparer.Ordinal).ToArray();
+        return unresolved.ToArray();
     }
 
     public static string ReadRecoverySource(MountedRootLease mount, string operationDirectory, Guid operation)
@@ -178,55 +188,143 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     {
         CheckBoundDirectory();
         ClearStaging();
-        var entries = Directory.GetFileSystemEntries(_operationDirectory)
-            .Where(p => Path.GetFileName(p) != "writer.lock").ToArray();
-        foreach (var entry in entries)
-        {
-            string name = Path.GetFileName(entry);
-            if (name != "movejournal.json" &&
-                !(name.StartsWith("journal-", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.Ordinal) &&
-                  Guid.TryParseExact(name[8..^4], "N", out _)))
-                throw new IOException("Unexpected move journal contents; WinVal left them in place.");
-            RequireOrdinaryFile(entry);
-        }
-        // Keep the authoritative record until after temporary receipts are removed.
-        foreach (var entry in entries.OrderBy(p => Path.GetFileName(p) == "movejournal.json"))
-        {
-            using var file = HoldForRemoval(entry, directory: false);
-            MarkForRemoval(file);
-        }
+        if (Directory.GetFileSystemEntries(_operationDirectory).Any(p => !IsResolvedShellEntry(Path.GetFileName(p))))
+            throw new IOException("Unexpected move journal contents; WinVal left them in place.");
+
+        // Retire the active name atomically before deleting the durable record. A crash
+        // during cleanup cannot turn a previously active move into an apparent pre-state shell.
+        string root = Path.GetDirectoryName(_operationDirectory)!;
+        string tomb = Path.Combine(root, "resolved-" + _operation.ToString("N"));
         _singleWriter.Dispose();
-        using (var writer = HoldForRemoval(Path.Combine(_operationDirectory, "writer.lock"), directory: false))
-            MarkForRemoval(writer);
-        MarkForRemoval(_directory);
+        CheckBoundDirectory();
+        RenameHeldDirectory(_directory, tomb);
+        _directory.Dispose();
+        _ = TryPruneShell(_mount, root, _operation, resolved: true);
     }
+
+    private static bool TryPruneShell(MountedRootLease mount, string root, Guid operation, bool resolved)
+    {
+        string path = Path.Combine(root, (resolved ? "resolved-" : "") + operation.ToString("N"));
+        // The older mover wrote random root stages, not operation-owned stages. Never infer
+        // that an unclaimed older stage was unrelated to a bare journal; keep both for review.
+        bool NoLegacyStages() => !Directory.EnumerateFileSystemEntries(mount.Root, ".prifol-copy-*",
+            SearchOption.TopDirectoryOnly).Any();
+        try
+        {
+            if (!resolved && !NoLegacyStages()) return false;
+            using var parent = OpenBound(mount, root, directory: true, access: 0x80, share: 3);
+            using var dir = OpenBound(mount, path, directory: true, access: 0x10080, share: 3);
+            bool KnownOnly() => Directory.EnumerateFileSystemEntries(path).All(p => resolved
+                ? IsResolvedShellEntry(Path.GetFileName(p)) : Path.GetFileName(p) == "writer.lock");
+            if (!KnownOnly()) return false;
+
+            // Acquire the exact existing writer lock exclusively, or create it exclusively.
+            // The move has no source/destination changes before durable CopyIntent. With an
+            // active name, no state, no candidate, no stage and no legacy root stage, this
+            // can only be the initialization shell. A live writer prevents acquisition.
+            string writerPath = Path.Combine(path, "writer.lock");
+            using (var writer = OpenBound(mount, writerPath, directory: false, access: 0x10080, share: 0,
+                       create: EntryExists(writerPath) ? 3u : 1u))
+            {
+                var lockInfo = FileInformation(writer);
+                if (lockInfo.SizeHigh != 0 || lockInfo.SizeLow != 0 || !KnownOnly() || !resolved && !NoLegacyStages())
+                    return false;
+                var entries = Directory.GetFileSystemEntries(path)
+                    .Where(p => Path.GetFileName(p) != "writer.lock").ToArray();
+                if (!resolved && entries.Length != 0) return false;
+                if (entries.Any(p => !IsResolvedShellEntry(Path.GetFileName(p)))) return false;
+                var files = new List<SafeFileHandle>();
+                try
+                {
+                    foreach (var entry in entries) files.Add(OpenBound(mount, entry, directory: false, access: 0x10080, share: 3));
+                    foreach (var file in files) MarkForRemoval(mount, file);
+                }
+                finally { foreach (var file in files) file.Dispose(); }
+                MarkForRemoval(mount, writer);
+            }
+            // The OS refuses a nonempty directory, including an entry created after release.
+            MarkForRemoval(mount, dir);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsResolvedShellEntry(string? name) =>
+        name is "movejournal.json" or "writer.lock" ||
+        name is not null && name.StartsWith("journal-", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.Ordinal) &&
+            Guid.TryParseExact(name[8..^4], "N", out _);
 
     private SafeFileHandle HoldForRemoval(string path, bool directory)
     {
         CheckBoundDirectory();
-        if (directory) RequireOrdinaryDirectory(path); else RequireOrdinaryFile(path);
-        var handle = CreateFileW(path, 0x10080, 3, IntPtr.Zero, 3, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
+        return OpenBound(_mount, path, directory, 0x10080, 3);
+    }
+
+    private static SafeFileHandle OpenBound(MountedRootLease mount, string path, bool directory, uint access, uint share, uint create = 3)
+    {
+        mount.Recheck();
+        var handle = CreateFileW(path, access, share, IntPtr.Zero, create, directory ? 0x02200000u : 0x00200000u, IntPtr.Zero);
         try
         {
             if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-            if (!GetFileInformationByHandle(handle, out var info))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            var info = FileInformation(handle);
             const uint reparse = 0x400, dir = 0x10;
             var final = new System.Text.StringBuilder(1024);
             uint n = GetFinalPathNameByHandleW(handle, final, 1024, 2 | 8);
-            string expected = @"\Device\VeraCryptVolume" + _mount.Root[0] + path[2..];
+            string expected = @"\Device\VeraCryptVolume" + mount.Root[0] + path[2..];
             if (n is 0 or >= 1024 || !string.Equals(expected, final.ToString().TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ||
                 (info.Attributes & reparse) != 0 || ((info.Attributes & dir) != 0) != directory || !directory && info.Links != 1)
                 throw new IOException("Move cleanup cannot establish the exact ordinary path.");
+            CheckUnnamedDataOnly(handle, directory);
             return handle;
         }
         catch { handle.Dispose(); throw; }
     }
 
-    private void MarkForRemoval(SafeFileHandle handle)
+    private static void CheckUnnamedDataOnly(SafeFileHandle handle, bool directory)
     {
-        _mount.Recheck();
+        byte[] info = new byte[16384];
+        if (!GetFileInformationByHandleEx(handle, 7, info, (uint)info.Length))
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (directory && error == 38) return;
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        int n = BitConverter.ToInt32(info, 4);
+        if (directory && n == 0 && BitConverter.ToInt32(info, 0) == 0) return;
+        if (directory || n <= 0 || n > 512 || n % 2 != 0 || BitConverter.ToInt32(info, 0) != 0 ||
+            System.Text.Encoding.Unicode.GetString(info, 24, n) != "::$DATA")
+            throw new IOException("Move cleanup found an unsupported data stream.");
+    }
+
+    private static NativeInfo FileInformation(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return info;
+    }
+
+    private void MarkForRemoval(SafeFileHandle handle) => MarkForRemoval(_mount, handle);
+
+    private static void MarkForRemoval(MountedRootLease mount, SafeFileHandle handle)
+    {
+        mount.Recheck();
         if (!SetFileInformationByHandle(handle, 4, [1], 1))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    private static void RenameHeldDirectory(SafeFileHandle handle, string destination)
+    {
+        var name = System.Text.Encoding.Unicode.GetBytes(destination + "\0");
+        int lengthOffset = IntPtr.Size == 8 ? 16 : 8;
+        int nameOffset = lengthOffset + sizeof(int);
+        var data = new byte[nameOffset + name.Length];
+        BitConverter.GetBytes(name.Length - sizeof(char)).CopyTo(data, lengthOffset);
+        name.CopyTo(data, nameOffset);
+        if (!SetFileInformationByHandle(handle, 3, data, (uint)data.Length))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     }
 
@@ -310,6 +408,10 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle h, out NativeInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int kind, [Out] byte[] info, uint size);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle h, int kind, byte[] info, uint size);

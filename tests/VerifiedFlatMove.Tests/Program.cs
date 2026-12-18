@@ -187,6 +187,28 @@ static int NativeFixtures()
     }
     try
     {
+        string journalRoot = Directory.CreateDirectory(Path.Combine(drive, "WinVal-Move-Journal")).FullName;
+        string shellEmpty = Directory.CreateDirectory(Path.Combine(journalRoot, Guid.NewGuid().ToString("N"))).FullName;
+        string shellWriter = Directory.CreateDirectory(Path.Combine(journalRoot, Guid.NewGuid().ToString("N"))).FullName;
+        string shellActive = Directory.CreateDirectory(Path.Combine(journalRoot, Guid.NewGuid().ToString("N"))).FullName;
+        string shellStage = Directory.CreateDirectory(Path.Combine(journalRoot, Guid.NewGuid().ToString("N"))).FullName;
+        string tomb = Directory.CreateDirectory(Path.Combine(journalRoot, "resolved-" + Guid.NewGuid().ToString("N"))).FullName;
+        inVault.AddRange([shellEmpty, shellWriter, shellActive, shellStage, tomb]);
+        File.WriteAllBytes(Path.Combine(shellWriter, "writer.lock"), []);
+        Directory.CreateDirectory(Path.Combine(shellStage, "copy-stage"));
+        File.WriteAllText(Path.Combine(tomb, "movejournal.json"), "Discardable terminal test-marker only");
+        using (var active = new FileStream(Path.Combine(shellActive, "writer.lock"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+        {
+            var open = EncryptedFlatMoveJournal.FindOperationDirectories(lease);
+            if (Directory.Exists(shellEmpty) || Directory.Exists(shellWriter) || Directory.Exists(tomb) ||
+                !open.Contains(shellActive) || !open.Contains(shellStage))
+                throw new Exception("Native pre-state cleanup lost a live writer or unknown staged data.");
+        }
+        if (EncryptedFlatMoveJournal.FindOperationDirectories(lease).Contains(shellActive) || Directory.Exists(shellActive))
+            throw new Exception("An abandoned exact writer-only shell was not retired after the writer closed.");
+        Directory.Delete(shellStage, recursive: true); // Only the deliberately created test artifact.
+        Console.WriteLine("PASS actual W: isolated empty/writer-only shell, stale terminal receipt, live writer, and stage cases.");
+
         ExpectRefusal("held open", () => Seed("Held"), source =>
             new FileStream(Path.Combine(source, "seed.txt"), FileMode.Open, FileAccess.Read, FileShare.None));
         ExpectRefusal("absolute path over 260 characters", () =>
