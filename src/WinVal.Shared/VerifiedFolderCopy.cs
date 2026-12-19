@@ -12,9 +12,10 @@ public static class VerifiedFolderCopy
     private const int BufferSize = 128 * 1024;
 
     public static string Copy(string source, string destination, IProgress<string>? progress = null,
-        CancellationToken cancellationToken = default, Action? targetValidation = null)
+        CancellationToken cancellationToken = default, Action? targetValidation = null, Func<string>? createOwnedStage = null)
     {
         CopyStage stageCode = CopyStage.CopyStageSetup;
+        string relative = ".";
         try
         {
         if (!Path.IsPathFullyQualified(source) || !Path.IsPathFullyQualified(destination))
@@ -37,10 +38,18 @@ public static class VerifiedFolderCopy
         if (drive.AvailableFreeSpace < budget)
             throw new IOException("There is not enough free space to copy this folder.");
 
-        string stage = Path.Combine(parent, ".prifol-copy-" + Guid.NewGuid().ToString("N"));
+        string stage = createOwnedStage?.Invoke() ?? Path.Combine(parent, ".prifol-copy-" + Guid.NewGuid().ToString("N"));
+        if (createOwnedStage is not null)
+        {
+            CheckAncestors(stage);
+            if (Directory.EnumerateFileSystemEntries(stage).Any() ||
+                Within(source, stage) || Within(stage, source) || Within(destination, stage) || Within(stage, destination) ||
+                !string.Equals(Path.GetPathRoot(stage), Path.GetPathRoot(parent), PathComparison))
+                throw new IOException("The operation's staging folder is not safe.");
+        }
         string payload = Path.Combine(stage, "data");
         string marker = Path.Combine(stage, "incomplete.txt");
-        Directory.CreateDirectory(stage);
+        if (createOwnedStage is null) Directory.CreateDirectory(stage);
         using (var journal = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
         {
             journal.Write("Incomplete verified copy. The original was not changed. Do not use this staging folder as a backup.\r\n"u8);
@@ -52,6 +61,7 @@ public static class VerifiedFolderCopy
         var expected = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
+            relative = entry.RelativePath;
             cancellationToken.ThrowIfCancellationRequested();
             string input = Path.Combine(source, entry.RelativePath);
             string output = Path.Combine(payload, entry.RelativePath);
@@ -76,6 +86,7 @@ public static class VerifiedFolderCopy
             Directory.SetLastWriteTimeUtc(Path.Combine(payload, entry.RelativePath), entry.ModifiedUtc);
         Directory.SetLastWriteTimeUtc(payload, Directory.GetLastWriteTimeUtc(source));
 
+        relative = ".";
         stageCode = CopyStage.StageVerification;
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during the copy.");
@@ -85,6 +96,7 @@ public static class VerifiedFolderCopy
             throw new IOException("Verification failed: staged files differ from the source.");
         foreach (var entry in entries.Where(e => !e.Directory))
         {
+            relative = entry.RelativePath;
             cancellationToken.ThrowIfCancellationRequested();
             string input = Path.Combine(source, entry.RelativePath);
             string output = Path.Combine(payload, entry.RelativePath);
@@ -97,6 +109,7 @@ public static class VerifiedFolderCopy
                 !Hash(stageStream, null, cancellationToken).AsSpan().SequenceEqual(reference))
                 throw new IOException("Verification failed: file contents changed.");
         }
+        relative = ".";
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during verification.");
 
@@ -107,12 +120,16 @@ public static class VerifiedFolderCopy
         cancellationToken.ThrowIfCancellationRequested();
         Directory.Move(payload, destination); // A rename beside the final target; does not overwrite it.
         stageCode = CopyStage.CopyPromotion;
-        try { File.Delete(marker); Directory.Delete(stage); } catch (IOException) { }
+        try { if (createOwnedStage is null) { File.Delete(marker); Directory.Delete(stage); } } catch (IOException) { }
         catch (UnauthorizedAccessException) { }
         return destination;
         }
         catch (CopyGateException) { throw; }
-        catch (Exception e) when (CopyGateException.IsExpected(e)) { throw new CopyGateException(stageCode); }
+        catch (Exception e) when (CopyGateException.IsExpected(e))
+        {
+            if (createOwnedStage is not null) throw CopyGateException.Move(stageCode, relative, e);
+            throw new CopyGateException(stageCode, CopyGateException.WindowsError(e));
+        }
     }
 
     private static bool Within(string ancestor, string candidate) =>

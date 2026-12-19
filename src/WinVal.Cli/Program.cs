@@ -21,10 +21,60 @@ switch (args[0].ToLowerInvariant())
 
 static int Panel()
 {
-    if (!File.Exists(WinValPaths.AppExe)) return 1;
-    Process.Start(new ProcessStartInfo(WinValPaths.AppExe, "--panel") { UseShellExecute = false });
-    return 0;
+    if (!File.Exists(WinValPaths.AppExe))
+    {
+        Console.Error.WriteLine("WinVal is not installed.");
+        return 1;
+    }
+
+    if (!WinValRunning())
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(WinValPaths.AppExe)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Path.GetDirectoryName(WinValPaths.AppExe)!
+            });
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            Console.Error.WriteLine("Could not start WinVal.");
+            return 1;
+        }
+    }
+
+    long deadline = Environment.TickCount64 + 30_000;
+    while (Environment.TickCount64 < deadline)
+    {
+        try
+        {
+            using var show = EventWaitHandle.OpenExisting(WinValPaths.ShowEvent);
+            show.Set();
+            if (!WinValRunning())
+            {
+                Console.Error.WriteLine("WinVal did not stay running.");
+                return 1;
+            }
+            Console.WriteLine("WinVal is open.");
+            return 0;
+        }
+        catch (WaitHandleCannotBeOpenedException)
+        {
+            Thread.Sleep(200);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("WinVal is running, but its window event is not available.");
+            return 1;
+        }
+    }
+
+    Console.Error.WriteLine("WinVal did not become ready.");
+    return 1;
 }
+
+static bool WinValRunning() => Process.GetProcessesByName("WinVal").Length > 0;
 
 static int Stop()
 {

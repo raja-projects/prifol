@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\WinVal.Shared\WinVal.Shared.csproj" />
+    <ProjectReference Include="..\WinVal.App\WinVal.App.csproj" />
   </ItemGroup>
 </Project>

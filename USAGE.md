@@ -54,7 +54,9 @@ It stays stopped until you type `wv` again or restart the PC.
 
 Settings, Apps, Installed apps, WinVal, Uninstall.
 
-Everything in your store folder is copied to `Documents\WinVal Export` first.
+Choose an existing private local export folder. WinVal verifies the unencrypted export before asking whether to keep the encrypted container; keeping it is the default.
+
+A `W:\WinVal-Retained-Move-...` folder is an interrupted copy preserved for review. It stays encrypted in the vault and is included in the verified uninstall export.
 
 ## If you forget the code
 

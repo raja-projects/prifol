@@ -7,4 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="../../src/WinVal.Shared/WinVal.Shared.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../src/WinVal.App/Vault.cs" Link="Vault.cs" />
+    <Compile Include="../../src/WinVal.Installer/EngineShortcutCleanup.cs" Link="EngineShortcutCleanup.cs" />
+  </ItemGroup>
 </Project>
