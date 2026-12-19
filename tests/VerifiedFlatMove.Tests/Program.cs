@@ -48,6 +48,7 @@ try
     CheckNestedRoundTrip();
     CheckPartialRollback();
     CheckRealOrchestrationBothRefusals();
+    CheckCopyProvedRollback();
     CheckChangedCopyIntentArchive();
     CheckInstallerHandoffContracts();
     return 0;
@@ -307,6 +308,62 @@ static void CheckRealOrchestrationBothRefusals()
         finally { Directory.Delete(temp, recursive: true); }
     }
     Console.WriteLine("PASS MainForm's shared non-exception and catch orchestration after rename: exact source restored, verified duplicate and journal retired.");
+}
+
+static void CheckCopyProvedRollback()
+{
+    string work = Directory.CreateTempSubdirectory("winval-copy-proved-").FullName;
+    try
+    {
+        string source = Directory.CreateDirectory(Path.Combine(work, "Original")).FullName;
+        string vault = Directory.CreateDirectory(Path.Combine(work, "Vault")).FullName;
+        string duplicate = Directory.CreateDirectory(Path.Combine(vault, "Original")).FullName;
+        string originalFile = Path.Combine(source, "verified.bin");
+        string duplicateFile = Path.Combine(duplicate, "verified.bin");
+        byte[] expected = [0, 1, 127, 128, 255, 0];
+        File.WriteAllBytes(originalFile, expected);
+        var manifest = VaultManifest.Capture(source);
+        File.Copy(originalFile, duplicateFile);
+        File.SetLastWriteTimeUtc(duplicateFile, File.GetLastWriteTimeUtc(originalFile));
+        var entry = new MoveFileIdentity("verified.bin", 12, expected.Length, File.GetLastWriteTimeUtc(originalFile).Ticks,
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(expected)));
+        var original = new MoveTree(1, 11, [entry]);
+        var copied = new MoveTree(2, 21, [entry with { FileId = 22 }]);
+        var op = Guid.NewGuid();
+        var journal = new SharingFixtureJournal(vault, op);
+        journal.Flush(new(1, op, FolderMovePhase.CopyProved, original, copied, 0, false));
+        using var boundary = new CopyProvedFixtureBoundary(() =>
+            VaultManifest.Verify(source, manifest) && File.ReadAllBytes(originalFile).SequenceEqual(expected));
+        int cleanupCalls = 0;
+        var result = MoveRunOrchestrator.Run(boundary, boundary, journal, op, existing: true,
+            () => throw new Exception("CopyProved must not resume a partial copy."),
+            () => throw new Exception("CopyProved refusal must not run successful-move cleanup."),
+            () => throw new Exception("CopyProved refusal must take the verified rollback route."),
+            () =>
+            {
+                // This fixture models the terminal filesystem operations without mounting a vault.
+                // The real rollback must first verify the original and durably enter RolledBack.
+                if (journal.Read() is not { Phase: FolderMovePhase.RolledBack, ConfirmedRetired: 0, PendingEntry: false } ||
+                    boundary.RestoreChecks != 1 || boundary.OriginalVerifications != 1 ||
+                    !VaultManifest.Verify(source, manifest) || !VaultManifest.Verify(duplicate, manifest))
+                    throw new Exception("The duplicate was not eligible for verified cleanup.");
+                File.Delete(duplicateFile);
+                Directory.Delete(duplicate);
+                journal.Clear();
+                cleanupCalls++;
+                return true;
+            },
+            () => throw new Exception("The unchanged source must not be archived."));
+
+        if (result != FolderMoveOutcome.RolledBackClean || cleanupCalls != 1 ||
+            !VaultManifest.Verify(source, manifest) || !File.ReadAllBytes(originalFile).SequenceEqual(expected) ||
+            Directory.Exists(duplicate) || journal.Read() is not null || Directory.Exists(journal.OperationPath) ||
+            Directory.Exists(journal.TombstonePath) || Directory.Exists(journal.Root) ||
+            Directory.EnumerateFileSystemEntries(vault).Any())
+            throw new Exception("CopyProved rollback did not preserve the original and leave an empty vault.");
+        Console.WriteLine("PASS CopyProved rollback preserves the original byte-for-byte and removes the exact vault duplicate, journal, tombstone and empty root.");
+    }
+    finally { Directory.Delete(work, recursive: true); }
 }
 
 static void CheckChangedCopyIntentArchive()
@@ -1049,6 +1106,40 @@ sealed class KillTerminalJournal(IFlatMoveJournal durable, string nonce) : IFlat
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
+}
+
+sealed class CopyProvedFixtureBoundary(Func<bool> originalIsExact) : IFlatMoveBoundary, IVerifiedMoveRollbackBoundary
+{
+    public int RestoreChecks { get; private set; }
+    public int OriginalVerifications { get; private set; }
+    public void HoldAndRecheckDestination(MoveTree destination) => throw new IOException("Injected refusal before source rename.");
+    public MoveWitness ReconcileSource(MoveTree original, Guid operation) =>
+        originalIsExact() ? new(TreeLocation.Original, 0) : new(TreeLocation.Ambiguous, -1);
+    public bool TryRestoreUnretired(MoveTree original, Guid operation)
+    {
+        RestoreChecks++;
+        return originalIsExact();
+    }
+    public void VerifyOriginalAfterRollback(FolderMoveState state)
+    {
+        if (!originalIsExact() || state.Phase != FolderMovePhase.RolledBack)
+            throw new Exception("CopyProved rollback did not verify the unchanged original.");
+        OriginalVerifications++;
+    }
+
+    // Crossing any of these boundaries would mean the pre-rename rollback took the wrong route.
+    public MoveTree ReadExclusiveOrdinaryFlatSource() => throw new NotSupportedException();
+    public MoveTree CopyAndHoldDestination(MoveTree original) => throw new NotSupportedException();
+    public void RenameToQuarantine(MoveTree original, Guid operation) => throw new NotSupportedException();
+    public void HoldVerifiedQuarantine(MoveTree original, Guid operation, int missingPrefix) => throw new NotSupportedException();
+    public void RetireExactHeldEntry(MoveTree original, int index) => throw new NotSupportedException();
+    public void RetireEmptyHeldDirectory(MoveTree original) => throw new NotSupportedException();
+    public int ObserveRollbackPrefix(FolderMoveState state) => throw new NotSupportedException();
+    public RollbackStageIdentity ReserveRollbackStage(MoveTree original) => throw new NotSupportedException();
+    public MoveTree? InspectCompleteRollbackStage(MoveTree original, RollbackStageIdentity stage) => throw new NotSupportedException();
+    public MoveTree ReconstructRollbackStage(FolderMoveState state, RollbackStageIdentity stage) => throw new NotSupportedException();
+    public void PublishVerifiedRollback(FolderMoveState state) => throw new NotSupportedException();
+    public void Dispose() { }
 }
 
 sealed class SharingFixtureJournal : IFlatMoveJournal
