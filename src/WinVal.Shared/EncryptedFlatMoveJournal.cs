@@ -143,6 +143,9 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         if (state?.Phase != FolderMovePhase.CopyIntent || state.Destination is not null ||
             state.PendingEntry || state.ConfirmedRetired != 0)
             throw new IOException("No exact uncommitted move proves this staging path. WinVal kept it for review.");
+        // No payload was created if acquisition or journal replacement failed first.
+        // Don't require opening the very file that caused the refusal to clear empty bookkeeping.
+        if (!EntryExists(StagePath)) return;
         boundary.WithExactUnpublishedSource(state.Original, _operation, () => ClearStaging());
     }
 
@@ -279,7 +282,22 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         CheckBoundDirectory();
         RenameHeldDirectory(_directory, tomb);
         _directory.Dispose();
-        _ = TryPruneShell(_mount, root, _operation, resolved: true);
+        if (TryPruneShell(_mount, root, _operation, resolved: true))
+            TryPruneEmptyRoot(_mount, root);
+    }
+
+    private static void TryPruneEmptyRoot(MountedRootLease mount, string root)
+    {
+        try
+        {
+            using var held = OpenBound(mount, root, directory: true, access: 0x10080, share: 3);
+            if (!Directory.EnumerateFileSystemEntries(root).Any())
+                MarkForRemoval(mount, held); // Nonrecursive; Windows refuses a concurrent new entry.
+        }
+        catch (Exception error) when (CopyGateException.IsExpected(error))
+        {
+            // Best-effort empty bookkeeping cleanup; a live or nonempty root must be kept.
+        }
     }
 
     private static bool TryPruneShell(MountedRootLease mount, string root, Guid operation, bool resolved)
@@ -418,7 +436,10 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
         catch (DirectoryNotFoundException) { return false; }
     }
 
-    public void Flush(FolderMoveState evidence)
+    public void Flush(FolderMoveState evidence) =>
+        CopyGateException.MoveStep(CopyStage.MoveJournalFlush, "movejournal.json", () => FlushCore(evidence));
+
+    private void FlushCore(FolderMoveState evidence)
     {
         if (evidence.Operation != _operation || evidence.Version != 1)
             throw new IOException("Unexpected move identity.");
@@ -431,17 +452,24 @@ public sealed class EncryptedFlatMoveJournal : IFlatMoveJournal, IDisposable
             !RollbackIsMonotonic(latest.Rollback, evidence.Rollback) || !VaultCleanupIsMonotonic(latest.VaultCleanup, evidence.VaultCleanup)))
             throw new IOException("Move evidence is not monotonic.");
         string candidate = Path.Combine(_operationDirectory, "journal-" + Guid.NewGuid().ToString("N") + ".tmp");
-        using (var file = new FileStream(candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        CopyGateException.MoveStep(CopyStage.MoveJournalFlush, Path.GetFileName(candidate), () =>
         {
+            using var file = new FileStream(candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
             JsonSerializer.Serialize(file, new Envelope(_source, evidence), _json);
             file.Flush(true);
-        }
-        CheckBoundDirectory();
-        var readback = Read();
-        if (latest is null ? readback is not null : readback is null || !SameState(latest, readback))
-            throw new IOException("Journal changed before replacing its exact record.");
-        if (!MoveFileExW(candidate, JournalPath, latest is null ? 8u : 9u))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        });
+        MoveSharingRetry.Run(() =>
+        {
+            if (!MoveFileExW(candidate, JournalPath, latest is null ? 8u : 9u))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return true;
+        }, beforeAttempt: () =>
+        {
+            CheckBoundDirectory();
+            var readback = Read(); // Its file handle has closed before the replacement attempt.
+            if (latest is null ? readback is not null : readback is null || !SameState(latest, readback))
+                throw new IOException("Journal changed before replacing its exact record.");
+        });
         RequireOrdinaryFile(JournalPath);
         using (var committed = new FileStream(JournalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 4096, FileOptions.WriteThrough))
             committed.Flush(true);

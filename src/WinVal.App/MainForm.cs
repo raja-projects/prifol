@@ -218,7 +218,7 @@ public sealed class MainForm : Form
         {
             Cursor = Cursors.WaitCursor;
             using var lease = new MountedRootLease(ObserveVault);
-            var outcome = RunMove(lease, pick.SelectedPath, operation, existing: false, out var retainedPaths);
+            var outcome = RunMove(lease, pick.SelectedPath, operation, existing: false, out var retainedPaths, out var refusal);
             if (outcome is FolderMoveOutcome.Moved or FolderMoveOutcome.Recovered)
             {
                 _msg.Text = "";
@@ -226,13 +226,13 @@ public sealed class MainForm : Form
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             else if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
-                ReportRollback(pick.SelectedPath, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths);
+                ReportRollback(pick.SelectedPath, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths, refusal);
             else if (outcome == FolderMoveOutcome.SourceChangedAfterCopy) ReportChangedSource(lease.Root, operation);
-            else ReportMoveReview(pick.SelectedPath, operation, "The move could not be verified as finished.");
+            else ReportMoveReview(pick.SelectedPath, operation, refusal?.Explain() ?? "The move could not be verified as finished.");
         }
         catch (Exception ex) when (IsMoveRefusal(ex))
         {
-            string reason = ex is CopyGateException gate ? gate.Explain() : ex.Message;
+            string reason = CopyGateException.Move(CopyStage.MoveOverall, ".", ex).Explain();
             ReportMoveReview(pick.SelectedPath, operation, reason);
         }
         finally { Cursor = Cursors.Default; }
@@ -258,16 +258,17 @@ public sealed class MainForm : Form
                 try
                 {
                     source = EncryptedFlatMoveJournal.ReadRecoverySource(lease, directory, operation);
-                    var outcome = RunMove(lease, source, operation, existing: true, out var retainedPaths);
+                    var outcome = RunMove(lease, source, operation, existing: true, out var retainedPaths, out var refusal);
                     if (outcome is FolderMoveOutcome.RolledBack or FolderMoveOutcome.RolledBackClean)
-                        ReportRollback(source, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths);
+                        ReportRollback(source, outcome == FolderMoveOutcome.RolledBackClean, retainedPaths, refusal);
                     else if (outcome == FolderMoveOutcome.SourceChangedAfterCopy) ReportChangedSource(lease.Root, operation);
                     else if (outcome == FolderMoveOutcome.ReviewRequired)
-                        ReportMoveReview(source, operation, "The interrupted move was not verified as finished.");
+                        ReportMoveReview(source, operation, refusal?.Explain() ?? "The interrupted move was not verified as finished.");
                 }
                 catch (Exception ex) when (IsMoveRefusal(ex) || ex is System.Text.Json.JsonException)
                 {
-                    if (source is not null) ReportMoveReview(source, operation, ex.Message);
+                    if (source is not null) ReportMoveReview(source, operation,
+                        CopyGateException.Move(CopyStage.MoveOverall, ".", ex).Explain());
                     else MessageBox.Show(this, "WinVal could not read a complete move record. Nothing from it was removed: " + directory,
                         "Move needs review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
@@ -282,23 +283,29 @@ public sealed class MainForm : Form
     }
 
     private static FolderMoveOutcome RunMove(MountedRootLease lease, string source, Guid operation, bool existing,
-        out IReadOnlyList<string> retainedPaths)
+        out IReadOnlyList<string> retainedPaths, out CopyGateException? refusal)
     {
         var paths = new List<string>();
         retainedPaths = paths;
         // Refusals known before the copy intent do not create a journal directory.
         EncryptedFlatMoveJournal? owned = null;
-        using var boundary = new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging(), operation);
-        if (!existing) _ = boundary.ReadExclusiveOrdinaryFlatSource();
-        using var journal = new EncryptedFlatMoveJournal(lease, source, operation, existing);
+        using var boundary = CopyGateException.MoveStep(CopyStage.MovePreflight, ".",
+            () => new WindowsFlatMoveBoundary(lease, source, () => owned!.BeginStaging(), operation));
+        if (!existing) _ = CopyGateException.MoveStep(CopyStage.MovePreflight, ".", boundary.ReadExclusiveOrdinaryFlatSource);
+        using var journal = CopyGateException.MoveStep(CopyStage.MoveJournalRead, "movejournal.json",
+            () => new EncryptedFlatMoveJournal(lease, source, operation, existing));
         owned = journal;
-        return MoveRunOrchestrator.Run(boundary, boundary, journal, operation, existing,
+        CopyGateException? diagnostic = null;
+        var outcome = MoveRunOrchestrator.Run(boundary, boundary, journal, operation, existing,
             () => journal.ClearInterruptedStaging(boundary), journal.ClearResolved,
             () => CleanRefusedMove(boundary, journal, operation),
-            () => boundary.CompleteVerifiedRollback(journal, paths.Add), journal.ArchiveChangedCopyIntent);
+            () => boundary.CompleteVerifiedRollback(journal, paths.Add), journal.ArchiveChangedCopyIntent,
+            error => diagnostic = error);
+        refusal = diagnostic;
+        return outcome;
     }
 
-    private void ReportRollback(string source, bool vaultCopyRemoved, IReadOnlyList<string> retainedPaths)
+    private void ReportRollback(string source, bool vaultCopyRemoved, IReadOnlyList<string> retainedPaths, CopyGateException? refusal)
     {
         _msg.Text = "Original restored.";
         string message = vaultCopyRemoved
@@ -307,6 +314,7 @@ public sealed class MainForm : Form
                 (retainedPaths.Count == 0 ? "There are no remaining work folders from this rollback." :
                     "Copies or work folders retained for review:" + Environment.NewLine +
                     string.Join(Environment.NewLine, retainedPaths.Distinct(StringComparer.OrdinalIgnoreCase)));
+        if (refusal is not null) message += Environment.NewLine + refusal.Explain();
         MessageBox.Show(this, message, "Original verified", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -321,11 +329,8 @@ public sealed class MainForm : Form
 
     private static void CleanRefusedMove(WindowsFlatMoveBoundary boundary, EncryptedFlatMoveJournal journal, Guid operation)
     {
-        var state = journal.Read();
-        if (state?.Phase == FolderMovePhase.CopyIntent)
-            journal.ClearInterruptedStaging(boundary);
-        if ((state is null || state.Phase == FolderMovePhase.CopyIntent) && !boundary.HasPublishedOrQuarantinedCopy(operation))
-            journal.ClearResolved();
+        MoveRunOrchestrator.ClearUnpublishedRefusal(journal, () => journal.ClearInterruptedStaging(boundary),
+            () => boundary.HasPublishedOrQuarantinedCopy(operation), journal.ClearResolved);
     }
 
     private void ReportMoveReview(string source, Guid operation, string reason)

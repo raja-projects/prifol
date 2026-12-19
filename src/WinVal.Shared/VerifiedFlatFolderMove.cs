@@ -32,115 +32,150 @@ public enum FolderMoveOutcome { Moved, Recovered, ReviewRequired, RolledBack, Ro
 
 public sealed class VerifiedFlatFolderMove(IFlatMoveBoundary boundary, IFlatMoveJournal journal)
 {
+    public CopyGateException? Refusal { get; private set; }
     public const string DirectoryDigest = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855";
     public FolderMoveOutcome Execute(Guid operation, bool userConfirmed)
     {
+        Refusal = null;
         if (!userConfirmed || operation == Guid.Empty) throw new InvalidOperationException("Explicit move confirmation is required.");
-        FolderMoveState? state = journal.Read();
+        FolderMoveState? state = CopyGateException.MoveStep(CopyStage.MoveJournalRead, "movejournal.json", journal.Read);
         bool resume = state is not null;
         if (state is null)
         {
-            var original = boundary.ReadExclusiveOrdinaryFlatSource();
-            ValidateTree(original);
+            var original = CopyGateException.MoveStep(CopyStage.MoveSourceRead, ".", () =>
+            {
+                var observed = boundary.ReadExclusiveOrdinaryFlatSource();
+                ValidateTree(observed);
+                return observed;
+            });
             state = new(1, operation, FolderMovePhase.CopyIntent, original, null, 0, false);
-            journal.Flush(state);
+            Flush(state);
         }
         if (state.Version != 1 || state.Operation != operation || !Enum.IsDefined(state.Phase))
-            return FolderMoveOutcome.ReviewRequired;
+            return Review(CopyStage.MoveJournalRead, "movejournal.json");
         if (state.Phase is FolderMovePhase.RolledBack or FolderMovePhase.RollbackIntent or FolderMovePhase.RollbackProved)
-            return FolderMoveOutcome.ReviewRequired;
+            return Review(CopyStage.MoveJournalRead, "movejournal.json");
         if (state.Phase == FolderMovePhase.CopyIntent)
         {
             // A destination not yet proved by the journal is never adopted automatically.
             // Retry a partial copy only if the original is still exact and there is no published copy.
             if (state.Destination is not null || state.ConfirmedRetired != 0 || state.PendingEntry)
-                return FolderMoveOutcome.ReviewRequired;
+                return Review(CopyStage.MoveJournalRead, "movejournal.json");
             if (resume)
             {
-                var current = boundary.ReadExclusiveOrdinaryFlatSource();
+                var current = CopyGateException.MoveStep(CopyStage.MoveResumeSourceRead, ".", boundary.ReadExclusiveOrdinaryFlatSource);
                 if (current.VolumeSerial != state.Original.VolumeSerial || current.FolderId != state.Original.FolderId ||
                     !current.Entries.SequenceEqual(state.Original.Entries) ||
-                    boundary.ReconcileSource(state.Original, operation) != new MoveWitness(TreeLocation.Original, 0))
-                    return FolderMoveOutcome.ReviewRequired;
+                    Reconcile(state.Original, operation) != new MoveWitness(TreeLocation.Original, 0))
+                    return Review(CopyStage.MoveReconcileSource);
             }
-            var destination = boundary.CopyAndHoldDestination(state.Original);
-            VerifyCopy(state.Original, destination);
+            var destination = CopyGateException.MoveStep(CopyStage.CopyTransfer, ".", () =>
+            {
+                var result = boundary.CopyAndHoldDestination(state.Original);
+                VerifyCopy(state.Original, result);
+                return result;
+            });
             state = state with { Phase = FolderMovePhase.CopyProved, Destination = destination };
-            journal.Flush(state);
+            Flush(state);
         }
         else
         {
-            if (state.Destination is null) return FolderMoveOutcome.ReviewRequired;
+            if (state.Destination is null) return Review(CopyStage.MoveJournalRead, "movejournal.json");
             VerifyCopy(state.Original, state.Destination);
         }
         if (state.ConfirmedRetired < 0 || state.ConfirmedRetired > state.Original.Entries.Length ||
             state.PendingEntry && (state.Phase != FolderMovePhase.Retiring || state.ConfirmedRetired == state.Original.Entries.Length))
-            return FolderMoveOutcome.ReviewRequired;
+            return Review(CopyStage.MoveJournalRead, "movejournal.json");
 
         MoveTree copy = state.Destination!;
-        boundary.HoldAndRecheckDestination(copy);
-        var witness = boundary.ReconcileSource(state.Original, operation);
+        HoldDestination(copy);
+        var witness = Reconcile(state.Original, operation);
         if (state.Phase == FolderMovePhase.Complete)
             return witness.Location == TreeLocation.Absent && state.ConfirmedRetired == state.Original.Entries.Length
-                ? FolderMoveOutcome.Recovered : FolderMoveOutcome.ReviewRequired;
+                ? FolderMoveOutcome.Recovered : Review(CopyStage.MoveReconcileSource);
 
         if (witness.Location == TreeLocation.Original)
         {
             if (state.Phase > FolderMovePhase.RenameIntent || witness.MissingPrefix != 0)
-                return FolderMoveOutcome.ReviewRequired;
+                return Review(CopyStage.MoveReconcileSource);
             state = state with { Phase = FolderMovePhase.RenameIntent };
-            journal.Flush(state);
-            boundary.HoldAndRecheckDestination(copy);
-            boundary.RenameToQuarantine(state.Original, operation);
+            Flush(state);
+            HoldDestination(copy);
+            CopyGateException.MoveStep(CopyStage.MoveRenameToQuarantine, ".", () =>
+                boundary.RenameToQuarantine(state.Original, operation));
             state = state with { Phase = FolderMovePhase.Quarantined };
-            journal.Flush(state);
-            witness = boundary.ReconcileSource(state.Original, operation);
+            Flush(state);
+            witness = Reconcile(state.Original, operation);
         }
         if (witness.Location == TreeLocation.Absent)
         {
             if (state.Phase != FolderMovePhase.FolderRetireIntent ||
                 state.ConfirmedRetired != state.Original.Entries.Length || state.PendingEntry)
-                return FolderMoveOutcome.ReviewRequired;
+                return Review(CopyStage.MoveReconcileSource);
             return Complete(state, copy, resume);
         }
         if (witness.Location != TreeLocation.Quarantine || state.Phase < FolderMovePhase.RenameIntent)
-            return FolderMoveOutcome.ReviewRequired;
+            return Review(CopyStage.MoveReconcileSource);
         int maxRecoverable = state.ConfirmedRetired + (state.PendingEntry ? 1 : 0);
         if (witness.MissingPrefix < state.ConfirmedRetired || witness.MissingPrefix > maxRecoverable)
-            return FolderMoveOutcome.ReviewRequired;
+            return Review(CopyStage.MoveReconcileSource);
         int count = state.Original.Entries.Length;
-        boundary.HoldVerifiedQuarantine(state.Original, operation, witness.MissingPrefix);
+        CopyGateException.MoveStep(CopyStage.MoveHoldQuarantine, ".", () =>
+            boundary.HoldVerifiedQuarantine(state.Original, operation, witness.MissingPrefix));
         int start = witness.MissingPrefix;
         if (start != state.ConfirmedRetired)
         {
             state = state with { ConfirmedRetired = start, PendingEntry = false };
-            journal.Flush(state);
+            Flush(state);
         }
         for (int i = start; i < count; i++)
         {
             state = state with { Phase = FolderMovePhase.Retiring, PendingEntry = true, ConfirmedRetired = i };
-            journal.Flush(state);
-            boundary.HoldAndRecheckDestination(copy);
-            boundary.RetireExactHeldEntry(state.Original, i);
-            witness = boundary.ReconcileSource(state.Original, operation);
+            string relative = state.Original.Entries[i].Name;
+            Flush(state, relative);
+            HoldDestination(copy, relative);
+            CopyGateException.MoveStep(CopyStage.MoveRetireEntry, relative, () =>
+                boundary.RetireExactHeldEntry(state.Original, i));
+            witness = Reconcile(state.Original, operation, relative);
             if (witness.Location != TreeLocation.Quarantine || witness.MissingPrefix != i + 1)
-                return FolderMoveOutcome.ReviewRequired;
+                return Review(CopyStage.MoveReconcileSource, relative);
             state = state with { PendingEntry = false, ConfirmedRetired = i + 1 };
-            journal.Flush(state);
+            Flush(state, relative);
         }
         state = state with { Phase = FolderMovePhase.FolderRetireIntent, PendingEntry = false };
-        journal.Flush(state);
-        boundary.HoldAndRecheckDestination(copy);
-        boundary.RetireEmptyHeldDirectory(state.Original);
-        if (boundary.ReconcileSource(state.Original, operation).Location != TreeLocation.Absent)
-            return FolderMoveOutcome.ReviewRequired;
+        Flush(state);
+        HoldDestination(copy);
+        CopyGateException.MoveStep(CopyStage.MoveRetireFolder, ".", () => boundary.RetireEmptyHeldDirectory(state.Original));
+        if (Reconcile(state.Original, operation).Location != TreeLocation.Absent)
+            return Review(CopyStage.MoveRetireFolder);
         return Complete(state, copy, resume);
     }
 
+    private FolderMoveOutcome Review(CopyStage stage, string path = ".")
+    {
+        Refusal = CopyGateException.Unverified(stage, path);
+        return FolderMoveOutcome.ReviewRequired;
+    }
+
+    private void Flush(FolderMoveState state, string? entry = null)
+    {
+        try { CopyGateException.MoveStep(CopyStage.MoveJournalFlush, "movejournal.json", () => journal.Flush(state)); }
+        catch (CopyGateException error) when (entry is not null)
+        {
+            throw error.WithRecovery($"Source entry for this journal update: '{entry}'.");
+        }
+    }
+
+    private MoveWitness Reconcile(MoveTree tree, Guid operation, string path = ".") =>
+        CopyGateException.MoveStep(CopyStage.MoveReconcileSource, path, () => boundary.ReconcileSource(tree, operation));
+
+    private void HoldDestination(MoveTree copy, string path = ".") =>
+        CopyGateException.MoveStep(CopyStage.PostCopyVerification, path, () => boundary.HoldAndRecheckDestination(copy));
+
     private FolderMoveOutcome Complete(FolderMoveState state, MoveTree copy, bool resume)
     {
-        boundary.HoldAndRecheckDestination(copy);
-        journal.Flush(state with { Phase = FolderMovePhase.Complete });
+        HoldDestination(copy);
+        Flush(state with { Phase = FolderMovePhase.Complete });
         return resume ? FolderMoveOutcome.Recovered : FolderMoveOutcome.Moved;
     }
 

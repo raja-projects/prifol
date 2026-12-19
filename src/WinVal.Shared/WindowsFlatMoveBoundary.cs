@@ -641,10 +641,14 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
             throw new IOException("The original path was not confirmed absent.");
     }
 
-    private Snapshot Acquire(string path, bool exclusiveSource, bool folderDelete)
+    private Snapshot Acquire(string path, bool exclusiveSource, bool folderDelete) =>
+        MoveSharingRetry.Run(() => AcquireOnce(path, exclusiveSource, folderDelete));
+
+    private static Snapshot AcquireOnce(string path, bool exclusiveSource, bool folderDelete)
     {
         ValidatePath(path);
-        var directory = Open(path, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true);
+        var directory = CopyGateException.MoveStep(CopyStage.MoveAcquire, ".",
+            () => Open(path, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true));
         var snapshot = new Snapshot(path, directory);
         try
         {
@@ -652,30 +656,42 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
             {
                 ValidateOrdinary(Metadata(held), true);
                 ValidateStreams(held, true);
-                foreach (var entry in Level(at))
+                foreach (var entry in Level(at, prefix))
                 {
                     string relative = prefix + entry.Name;
                     string full = Path.Combine(at, entry.Name);
-                    if (entry.Directory)
+                    try
                     {
-                        var child = Open(full, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true);
-                        try { snapshot.Directories.Add(relative, child); }
-                        catch { child.Dispose(); throw; }
-                        Walk(full, relative + "/", child);
+                        if (entry.Directory)
+                        {
+                            var child = Open(full, ReadAttributes | (folderDelete ? Delete : 0), ShareReadWrite, directory: true);
+                            try { snapshot.Directories.Add(relative, child); }
+                            catch { child.Dispose(); throw; }
+                        }
+                        else
+                        {
+                            var child = Open(full, Read | (exclusiveSource ? Delete : 0),
+                                exclusiveSource ? 0 : ShareRead, directory: false);
+                            try { snapshot.Files.Add(relative, new FileStream(child, FileAccess.Read)); }
+                            catch { child.Dispose(); throw; }
+                        }
                     }
-                    else
+                    catch (Exception error) when (CopyGateException.IsExpected(error))
                     {
-                        var child = Open(full, Read | (exclusiveSource ? Delete : 0),
-                            exclusiveSource ? 0 : ShareRead, directory: false);
-                        try { snapshot.Files.Add(relative, new FileStream(child, FileAccess.Read)); }
-                        catch { child.Dispose(); throw; }
+                        throw CopyGateException.AtEntry(relative, error);
                     }
+                    if (entry.Directory) Walk(full, relative + "/", snapshot.Directories[relative]);
                 }
             }
             Walk(path, "", directory);
             return snapshot;
         }
-        catch { snapshot.Dispose(); throw; }
+        catch
+        {
+            // Never keep a partially acquired tree locked across retry attempts.
+            snapshot.Dispose();
+            throw;
+        }
     }
 
     private static MoveTree Prove(Snapshot snapshot)
@@ -687,7 +703,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         {
             ValidateOrdinary(Metadata(held), true);
             ValidateStreams(held, true);
-            foreach (var entry in Level(at))
+            foreach (var entry in Level(at, prefix))
             {
                 string relative = prefix + entry.Name;
                 string expectedNative = rootNative + "\\" + relative.Replace('/', '\\');
@@ -697,7 +713,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
                         !string.Equals(Native(child), expectedNative, StringComparison.OrdinalIgnoreCase) ||
                         Metadata(child).Serial != root.Serial)
                         throw new IOException("A held folder is not bound to the exact selected tree.");
-                    entries.Add(ProveDirectory(child, relative));
+                    entries.Add(CopyGateException.MoveStep(CopyStage.MoveAcquire, relative, () => ProveDirectory(child, relative)));
                     Walk(Path.Combine(at, entry.Name), relative + "/", child);
                 }
                 else
@@ -706,7 +722,7 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
                         !string.Equals(Native(file.SafeFileHandle), expectedNative, StringComparison.OrdinalIgnoreCase) ||
                         Metadata(file.SafeFileHandle).Serial != root.Serial)
                         throw new IOException("A held file is not bound to the exact selected tree.");
-                    entries.Add(ProveFile(file, relative));
+                    entries.Add(CopyGateException.MoveStep(CopyStage.MoveAcquire, relative, () => ProveFile(file, relative)));
                 }
             }
         }
@@ -739,19 +755,26 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
         return new(name, Id(after), length, DateTime.FromFileTimeUtc((long)after.Modified).Ticks, sha);
     }
 
-    private static (string Name, bool Directory)[] Level(string path)
+    private static (string Name, bool Directory)[] Level(string path, string prefix = "")
     {
         var entries = new List<(string Name, bool Directory)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var full in Directory.EnumerateFileSystemEntries(path))
         {
-            ValidatePath(full);
             string name = Path.GetFileName(full);
-            var attributes = File.GetAttributes(full);
-            if (!VerifiedFlatFolderMove.IsOrdinaryName(name) || !seen.Add(name) ||
-                (attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Linked, ambiguous, or unsupported entries cannot be moved.");
-            entries.Add((name, (attributes & FileAttributes.Directory) != 0));
+            try
+            {
+                ValidatePath(full);
+                var attributes = File.GetAttributes(full);
+                if (!VerifiedFlatFolderMove.IsOrdinaryName(name) || !seen.Add(name) ||
+                    (attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Linked, ambiguous, or unsupported entries cannot be moved.");
+                entries.Add((name, (attributes & FileAttributes.Directory) != 0));
+            }
+            catch (Exception error) when (CopyGateException.IsExpected(error))
+            {
+                throw CopyGateException.AtEntry(prefix + name, error);
+            }
         }
         return entries.ToArray();
     }
@@ -856,8 +879,14 @@ public sealed class WindowsFlatMoveBoundary : IFlatMoveBoundary, IVerifiedMoveRo
 
     private static void VerifyExactTree(MoveTree expected, MoveTree current)
     {
-        if (expected.VolumeSerial != current.VolumeSerial || expected.FolderId != current.FolderId ||
-            !expected.Entries.SequenceEqual(current.Entries)) throw new IOException("Exact held tree identity or content changed.");
+        if (expected.VolumeSerial != current.VolumeSerial || expected.FolderId != current.FolderId)
+            throw new IOException("Exact held folder identity changed.");
+        for (int i = 0; i < Math.Max(expected.Entries.Length, current.Entries.Length); i++)
+        {
+            if (i < expected.Entries.Length && i < current.Entries.Length && expected.Entries[i] == current.Entries[i]) continue;
+            string entry = i < expected.Entries.Length ? expected.Entries[i].Name : current.Entries[i].Name;
+            throw CopyGateException.AtEntry(entry, new IOException("Exact held tree content changed."));
+        }
     }
 
     private static bool Exists(string path)

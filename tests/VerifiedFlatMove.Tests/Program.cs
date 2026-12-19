@@ -43,6 +43,7 @@ try
         throw new Exception("Refusal changed the source folder.");
     Console.WriteLine("PASS source folder still present. Native verified move was not executed.");
 
+    CheckSharingRefusals();
     CheckRecovery();
     CheckNestedRoundTrip();
     CheckPartialRollback();
@@ -54,6 +55,106 @@ try
 finally
 {
     Directory.Delete(root, recursive: true);
+}
+
+static void CheckSharingRefusals()
+{
+    foreach (int code in new[] { 32, 33, 5, 0 })
+    foreach (bool persistent in code is 32 or 33 ? new[] { false, true } : new[] { true })
+    {
+        string work = Directory.CreateTempSubdirectory("winval-sharing-").FullName;
+        try
+        {
+            string source = Directory.CreateDirectory(Path.Combine(work, "Original")).FullName;
+            string dir = Directory.CreateDirectory(Path.Combine(source, "nested")).FullName;
+            string file = Path.Combine(dir, "notes.txt");
+            File.WriteAllText(file, "original fixture");
+            var bytes = File.ReadAllBytes(file);
+            var modified = File.GetLastWriteTimeUtc(file);
+            string relative = "nested/notes.txt";
+            var fileEntry = new MoveFileIdentity(relative, 12, bytes.Length, modified.Ticks,
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)));
+            var nested = new MoveFileIdentity("nested", 13, 0, 1, VerifiedFlatFolderMove.DirectoryDigest, true);
+            var original = new MoveTree(1, 11, [fileEntry, nested]);
+            var dest = new MoveTree(2, 21, [fileEntry with { FileId = 22 }, nested with { FileId = 23 }]);
+            string vaultRoot = Directory.CreateDirectory(Path.Combine(work, "Vault")).FullName;
+            Guid operation = Guid.NewGuid();
+            var journal = new SharingFixtureJournal(vaultRoot, operation);
+            int attempts = 0, waits = 0;
+            bool held = false;
+            using var fake = new RecoveryBoundary(original, dest)
+            {
+                SourceRead = () => MoveSharingRetry.Run(() =>
+                {
+                    if (held) throw new Exception("The previous attempt left a handle open.");
+                    held = true;
+                    try
+                    {
+                        attempts++;
+                        using var otherEntry = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None);
+                        if (attempts == 1 || persistent)
+                        {
+                            Exception injected = code == 0 ? new IOException("Verification mismatch.") :
+                                new System.ComponentModel.Win32Exception(code);
+                            throw CopyGateException.Move(CopyStage.MoveAcquire, relative, injected);
+                        }
+                        return original;
+                    }
+                    finally { held = false; }
+                }, delay =>
+                {
+                    if (held || delay != TimeSpan.FromMilliseconds(500)) throw new Exception("Invalid retry pacing or handle lifetime.");
+                    using var released = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    waits++;
+                })
+            };
+            using var rollback = new UiRouteFixtureBoundary(source, Path.Combine(work, "NoQuarantine"), false);
+            int cleanup = 0;
+            FolderMoveOutcome? result = null;
+            CopyGateException? refusal = null;
+            try
+            {
+                result = MoveRunOrchestrator.Run(fake, rollback, journal, operation, existing: false,
+                    () => throw new Exception("No interrupted copy was expected."),
+                    () =>
+                    {
+                        if (!fake.Published || fake.Original || fake.Retired != 2 ||
+                            journal.Read()?.Phase != FolderMovePhase.Complete)
+                            throw new Exception("The move did not complete with verified retirement.");
+                        Directory.Move(source, Path.Combine(vaultRoot, "Original"));
+                        journal.Clear();
+                    },
+                    () => MoveRunOrchestrator.ClearUnpublishedRefusal(journal,
+                        () => throw new Exception("An acquisition refusal should not have staged a payload."),
+                        () => fake.Published || File.Exists(Path.Combine(work, "NoQuarantine")),
+                        () => { cleanup++; journal.Clear(); }),
+                    () => throw new Exception("The source was never quarantined for this refusal."),
+                    () => throw new Exception("No changed-source archive was expected."));
+            }
+            catch (CopyGateException error) { refusal = error; }
+
+            int expected = code is 32 or 33 ? persistent ? 5 : 2 : 1;
+            if (attempts != expected || waits != expected - 1 || held || journal.Read() is not null ||
+                Directory.Exists(journal.Root) || Directory.Exists(journal.OperationPath) || Directory.Exists(journal.TombstonePath) ||
+                Directory.EnumerateFileSystemEntries(vaultRoot, ".prifol-copy-*", SearchOption.AllDirectories).Any() ||
+                Directory.EnumerateFileSystemEntries(vaultRoot, "copy-stage", SearchOption.AllDirectories).Any())
+                throw new Exception("The attempt bound, disposal, or journal/staging cleanup was wrong.");
+            if (persistent)
+            {
+                if (result is not null || refusal?.Stage != CopyStage.MoveSourceRead ||
+                    refusal.RelativePath != relative || refusal.NativeCode != (code == 0 ? (int?)null : code) ||
+                    cleanup != 1 || !fake.Original || fake.Published || fake.Retired != 0 ||
+                    Directory.EnumerateFileSystemEntries(vaultRoot).Any() ||
+                    !File.ReadAllBytes(file).SequenceEqual(bytes) || File.GetLastWriteTimeUtc(file) != modified)
+                    throw new Exception("An acquisition refusal did not preserve the exact original or report its cause.");
+            }
+            else if (result != FolderMoveOutcome.Moved || refusal is not null || cleanup != 0 ||
+                Directory.Exists(source) || !File.ReadAllBytes(Path.Combine(vaultRoot, "Original", "nested", "notes.txt")).SequenceEqual(bytes))
+                throw new Exception("A released sharing conflict did not complete the move.");
+        }
+        finally { Directory.Delete(work, recursive: true); }
+    }
+    Console.WriteLine("PASS transient/persistent Win32 32/33 acquire, immediate non-sharing refusal, released handles and clean refused move.");
 }
 
 static void CheckRecovery()
@@ -397,9 +498,20 @@ static int NativeFixtures()
                 _ = boundary.ReadExclusiveOrdinaryFlatSource();
                 throw new Exception(name + " was unexpectedly accepted.");
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                if (hold is not null && (e is not CopyGateException gate ||
+                    gate.NativeCode is not (32 or 33) || gate.RelativePath != "seed.txt"))
+                    throw new Exception("Native held-file refusal did not identify the entry and Windows sharing error.", e);
+            }
         }
+        string journalFolder = Path.Combine(drive, "WinVal-Move-Journal");
         if (!VaultManifest.Verify(source, before) ||
+            Directory.Exists(Path.Combine(journalFolder, op.ToString("N"))) ||
+            Directory.Exists(Path.Combine(journalFolder, "resolved-" + op.ToString("N"))) ||
+            Directory.Exists(Path.Combine(Path.GetDirectoryName(source)!, "WinVal-Recovery-" + op.ToString("N"))) ||
+            Directory.EnumerateFileSystemEntries(workspace, "WinVal-RB-*").Any() ||
+            Directory.EnumerateFileSystemEntries(drive, ".prifol-copy-*").Any() ||
             (!string.Equals(source, final, StringComparison.OrdinalIgnoreCase) && Directory.Exists(final)))
             throw new Exception(name + " did not leave the original tree intact.");
         Console.WriteLine("PASS actual W: " + name + " refusal kept count, byte total, and SHA-256.");
@@ -527,7 +639,7 @@ static int NativeFixtures()
         inVault.Add(published);
         if (Directory.Exists(actual) || !VaultManifest.Verify(published, expected) ||
             !Directory.Exists(Path.Combine(published, "empty", "deeper")) ||
-            EncryptedFlatMoveJournal.FindOperationDirectories(lease).Any(p => Path.GetFileName(p) == operation.ToString("N")))
+            Directory.Exists(journalRoot))
             throw new Exception("Native nested recovery, hash, empty folder, or journal cleanup failed.");
         string changedSource = Seed("ArchiveChanged");
         var changedOp = Guid.NewGuid();
@@ -939,6 +1051,35 @@ sealed class KillTerminalJournal(IFlatMoveJournal durable, string nonce) : IFlat
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 }
 
+sealed class SharingFixtureJournal : IFlatMoveJournal
+{
+    public string Root { get; }
+    public string OperationPath { get; }
+    public string TombstonePath { get; }
+    private FolderMoveState? _state;
+    public SharingFixtureJournal(string vault, Guid id)
+    {
+        Root = Path.Combine(vault, "WinVal-Move-Journal");
+        OperationPath = Directory.CreateDirectory(Path.Combine(Root, id.ToString("N"))).FullName;
+        TombstonePath = Path.Combine(Root, "resolved-" + id.ToString("N"));
+        File.WriteAllBytes(Path.Combine(OperationPath, "writer.lock"), []);
+    }
+    public FolderMoveState? Read() => _state;
+    public void Flush(FolderMoveState evidence)
+    {
+        _state = evidence;
+        File.WriteAllText(Path.Combine(OperationPath, "movejournal.json"), evidence.Phase.ToString());
+    }
+    public void Clear()
+    {
+        Directory.Move(OperationPath, TombstonePath);
+        foreach (string entry in Directory.EnumerateFiles(TombstonePath)) File.Delete(entry);
+        Directory.Delete(TombstonePath);
+        if (!Directory.EnumerateFileSystemEntries(Root).Any()) Directory.Delete(Root);
+        _state = null;
+    }
+}
+
 sealed class InMemoryJournal : IFlatMoveJournal
 {
     public FolderMoveState? State { get; set; }
@@ -956,8 +1097,9 @@ sealed class RecoveryBoundary(MoveTree original, MoveTree destination) : IFlatMo
     public bool Original = true, Published, RefuseCopy, LostProof;
     private bool _quarantine;
     public int Retired;
+    public Func<MoveTree>? SourceRead { get; init; }
     public MoveTree ReadExclusiveOrdinaryFlatSource() =>
-        Original && !Published ? original : throw new IOException("Synthetic refused preflight");
+        Original && !Published ? (SourceRead?.Invoke() ?? original) : throw new IOException("Synthetic refused preflight");
     public MoveTree CopyAndHoldDestination(MoveTree proof)
     {
         if (RefuseCopy) throw new IOException("Synthetic interruption");

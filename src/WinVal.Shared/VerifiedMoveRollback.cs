@@ -39,8 +39,14 @@ public static class VerifiedMoveRollback
         }
         if (!IsRollbackPhase(state.Phase))
         {
-            if (state.Phase is not (FolderMovePhase.RenameIntent or FolderMovePhase.Quarantined or
+            if (state.Phase is not (FolderMovePhase.CopyProved or FolderMovePhase.RenameIntent or FolderMovePhase.Quarantined or
                 FolderMovePhase.Retiring or FolderMovePhase.FolderRetireIntent) || state.Destination is null)
+                return false;
+            // CopyProved precedes the rename intent. Only clean the duplicate if the
+            // exact original is still at its original name; don't infer a quarantine.
+            if (state.Phase == FolderMovePhase.CopyProved &&
+                (boundary is not IFlatMoveBoundary forward ||
+                 forward.ReconcileSource(state.Original, state.Operation) != new MoveWitness(TreeLocation.Original, 0)))
                 return false;
             if (state.ConfirmedRetired == 0 && boundary.TryRestoreUnretired(state.Original, state.Operation))
             {
@@ -49,6 +55,7 @@ public static class VerifiedMoveRollback
                 journal.Flush(state);
                 return true;
             }
+            if (state.Phase == FolderMovePhase.CopyProved) return false;
             int missing = boundary.ObserveRollbackPrefix(state);
             if (missing < 0) return false;
             state = state with { Phase = FolderMovePhase.RollbackIntent,

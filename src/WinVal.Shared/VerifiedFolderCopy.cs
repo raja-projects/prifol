@@ -15,6 +15,7 @@ public static class VerifiedFolderCopy
         CancellationToken cancellationToken = default, Action? targetValidation = null, Func<string>? createOwnedStage = null)
     {
         CopyStage stageCode = CopyStage.CopyStageSetup;
+        string relative = ".";
         try
         {
         if (!Path.IsPathFullyQualified(source) || !Path.IsPathFullyQualified(destination))
@@ -60,6 +61,7 @@ public static class VerifiedFolderCopy
         var expected = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         foreach (var entry in entries)
         {
+            relative = entry.RelativePath;
             cancellationToken.ThrowIfCancellationRequested();
             string input = Path.Combine(source, entry.RelativePath);
             string output = Path.Combine(payload, entry.RelativePath);
@@ -84,6 +86,7 @@ public static class VerifiedFolderCopy
             Directory.SetLastWriteTimeUtc(Path.Combine(payload, entry.RelativePath), entry.ModifiedUtc);
         Directory.SetLastWriteTimeUtc(payload, Directory.GetLastWriteTimeUtc(source));
 
+        relative = ".";
         stageCode = CopyStage.StageVerification;
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during the copy.");
@@ -93,6 +96,7 @@ public static class VerifiedFolderCopy
             throw new IOException("Verification failed: staged files differ from the source.");
         foreach (var entry in entries.Where(e => !e.Directory))
         {
+            relative = entry.RelativePath;
             cancellationToken.ThrowIfCancellationRequested();
             string input = Path.Combine(source, entry.RelativePath);
             string output = Path.Combine(payload, entry.RelativePath);
@@ -105,6 +109,7 @@ public static class VerifiedFolderCopy
                 !Hash(stageStream, null, cancellationToken).AsSpan().SequenceEqual(reference))
                 throw new IOException("Verification failed: file contents changed.");
         }
+        relative = ".";
         if (!Scan(source, cancellationToken).SequenceEqual(entries))
             throw new IOException("The source folder changed during verification.");
 
@@ -120,7 +125,11 @@ public static class VerifiedFolderCopy
         return destination;
         }
         catch (CopyGateException) { throw; }
-        catch (Exception e) when (CopyGateException.IsExpected(e)) { throw new CopyGateException(stageCode); }
+        catch (Exception e) when (CopyGateException.IsExpected(e))
+        {
+            if (createOwnedStage is not null) throw CopyGateException.Move(stageCode, relative, e);
+            throw new CopyGateException(stageCode, CopyGateException.WindowsError(e));
+        }
     }
 
     private static bool Within(string ancestor, string candidate) =>
